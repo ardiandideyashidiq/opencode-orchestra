@@ -52,6 +52,38 @@ describe("Shared Board Contract (src/board.ts)", () => {
     await storage.set("swarm:board:corrupt", { invalid: true });
     expect(await readBoard(storage, "corrupt")).toEqual([]);
   });
+
+  test("serializes concurrent postToBoard calls without dropping posts or duplicating seq", async () => {
+    const map = new Map<string, unknown>();
+    const asyncStorage: PluginStorage = {
+      async get(key) {
+        await Promise.resolve();
+        return map.get(key);
+      },
+      async set(key, value) {
+        await Promise.resolve();
+        map.set(key, value);
+      },
+      async remove(key) {
+        map.delete(key);
+      },
+    };
+
+    const posts = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        postToBoard(asyncStorage, "b-concurrent", {
+          author: `worker-${idx + 1}`,
+          message: `finding ${idx + 1}`,
+        }),
+      ),
+    );
+
+    const seqs = posts.map((p) => p.seq).sort((a, b) => a - b);
+    expect(seqs).toEqual([1, 2, 3, 4, 5]);
+    const stored = await readBoard(asyncStorage, "b-concurrent", 0);
+    expect(stored).toHaveLength(5);
+    expect(stored.map((p) => p.seq)).toEqual([1, 2, 3, 4, 5]);
+  });
 });
 
 describe("Swarm Worktree & Board Reliability (src/swarm.ts)", () => {
@@ -348,5 +380,29 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       {},
     );
     expect(readDelta.content).toBe("(no new posts on board)");
+
+    // Empty-task command usage prompts
+    const prevCount = prompted.length;
+    await commands.get("boost")!.execute({
+      sessionID: "s1",
+      prompt: { text: "   " },
+      delivery: "steer",
+    });
+    await commands.get("teamwork")!.execute({
+      sessionID: "s1",
+      prompt: { text: "" },
+      delivery: "steer",
+    });
+    await commands.get("swarm")!.execute({
+      sessionID: "s1",
+      prompt: { text: "" },
+      delivery: "steer",
+    });
+    expect(prompted[prevCount].text).toContain("without a task");
+    expect(prompted[prevCount].text).toContain("/boost");
+    expect(prompted[prevCount + 1].text).toContain("without a task");
+    expect(prompted[prevCount + 1].text).toContain("/teamwork");
+    expect(prompted[prevCount + 2].text).toContain("without a task");
+    expect(prompted[prevCount + 2].text).toContain("/swarm");
   });
 });

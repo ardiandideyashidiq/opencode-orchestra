@@ -200,7 +200,7 @@ export default Plugin.define({
             await ctx.session.prompt({
               ...prompt,
               sessionID,
-              text: "The user ran `/teamwork` without a task. Briefly show them the usage: `/teamwork [--swe | --review | --colosseum] [--qa-rounds=N] [--workers=N] [--model=provider/model] <task>`.",
+              text: "The user ran `/teamwork` without a task. Briefly show them the usage: `/teamwork [--swe | --review | --colosseum] [--qa-rounds=N] [--workers=N] [--no-interview] [--model=provider/model] <task>`.",
               delivery,
             });
             return;
@@ -257,7 +257,7 @@ export default Plugin.define({
             await ctx.session.prompt({
               ...prompt,
               sessionID,
-              text: "The user ran `/swarm` without a task. Briefly show them the usage: `/swarm [--fanout | --pipeline] [--workers=N] [--model=provider/model] <task>`.",
+              text: "The user ran `/swarm` without a task. Briefly show them the usage: `/swarm [--fanout | --pipeline] [--workers=N] [--worktree] [--model=provider/model] <task>`.",
               delivery,
             });
             return;

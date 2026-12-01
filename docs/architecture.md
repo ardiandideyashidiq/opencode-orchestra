@@ -33,14 +33,15 @@ Cocok untuk tugas **luas** yang bisa dipecah ke beberapa *slice* independen:
 
 ## Desain Model-Agnostic
 
-- **Pewarisan model otomatis**: `ctx.session.create({ parentID, title })` tidak mengunci field `model` kecuali user mengaturnya lewat `--model` atau opsi `model`. OpenCode otomatis memakai model aktif dari sesi induk (Claude, GPT, Gemini, DeepSeek, Qwen, Ollama, dll.).
+- **Pewarisan model eksplisit**: `runIsolatedWorker()` membaca model aktif sesi induk via `ctx.session.get({ sessionID: parentID })` lalu meneruskannya secara eksplisit ke `ctx.session.create({ ..., model })` (kecuali user mengaturnya lewat `--model` atau opsi `model`), karena mengosongkan `model` di OpenCode akan jatuh ke model default global. Saat `--worktree` aktif, `parentID` dikosongkan dan `location: { directory }` diteruskan karena OpenCode mengabaikan `location` jika `parentID` diisi.
 - **Isolasi & pembatalan bersih**: Setiap *worker* berjalan di *child session* terpisah dan memeriksa `AbortSignal` sebelum/sesudah pemanggilan agar pembatalan berjalan cepat dan konsisten.
 
 ## Struktur Kode Sumber
 
-- [`src/index.ts`](../src/index.ts): Registrasi plugin (`Plugin.define`), slash command (`/boost`, `/teamwork`, `/swarm`), dan tool (`boost`, `teamwork`, `swarm`).
-- [`src/pipeline.ts`](../src/pipeline.ts): Orkestrator `/boost`.
+- [`src/index.ts`](../src/index.ts): Registrasi plugin (`Plugin.define`), slash command (`/boost`, `/teamwork`, `/swarm`), dan tool (`boost`, `teamwork`, `swarm`, `swarm_board_post`, `swarm_board_read`).
+- [`src/pipeline.ts`](../src/pipeline.ts): Orkestrator `/boost` dan helper `runIsolatedWorker()`.
 - [`src/teamwork.ts`](../src/teamwork.ts): Orkestrator `/teamwork`.
 - [`src/swarm.ts`](../src/swarm.ts): Orkestrator `/swarm`.
+- [`src/board.ts`](../src/board.ts): Helper `PluginStorage` untuk shared message board (`swarm:board:<boardId>`) dan persistensi milestone (`teamwork:run:<runId>`).
 - [`src/prompts.ts`](../src/prompts.ts): Template prompt untuk seluruh peran *worker* dan *orchestrator*.
 - [`src/parser.ts`](../src/parser.ts): Parser argumen CLI, `provider/model`, ekstraktor teks asisten, parser *slice* swarm, dan parser verdict.

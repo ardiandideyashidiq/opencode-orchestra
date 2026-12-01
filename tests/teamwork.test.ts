@@ -258,4 +258,165 @@ describe("runTeamworkPipeline", () => {
     expect(saved.status).toBe("completed");
     expect(saved.mode).toBe("swe");
   });
+
+  test("colosseum survives partial contender failure and proceeds to Judge", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `col-p-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait(input) {
+        if (input.sessionID === "col-p-2") {
+          throw new Error("contender 2 timed out");
+        }
+      },
+      async context(input) {
+        if (input.sessionID === "col-p-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Judge picked Contender #1" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: `Proposal ${input.sessionID}` }] }];
+      },
+      async generate() {
+        return { text: "colosseum" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-col-partial",
+      task: "Compare architectures",
+      mode: "colosseum",
+      workers: 3,
+    });
+
+    expect(res.report).toBe("Judge picked Contender #1");
+    expect(res.gateSummary).toContain("2/3");
+    expect(res.gateSummary).toContain("1 failed");
+    expect(res.childSessionIDs).toEqual(["col-p-1", "col-p-3", "col-p-4"]);
+  });
+
+  test("review degrades gracefully on single worker failure and persists failed status when both fail", async () => {
+    const store = new Map<string, unknown>();
+    const fakeStorage = {
+      async get(key: string) {
+        return store.get(key);
+      },
+      async set(key: string, value: unknown) {
+        store.set(key, value);
+      },
+      async remove(key: string) {
+        store.delete(key);
+      },
+    };
+
+    let counter = 0;
+    const partialClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `rev-p-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait(input) {
+        if (input.sessionID === "rev-p-2") {
+          throw new Error("critic crashed");
+        }
+      },
+      async context(input) {
+        if (input.sessionID === "rev-p-3") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Synthesized from Reviewer" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "Reviewer OK" }] }];
+      },
+      async generate() {
+        return { text: "review" };
+      },
+    };
+
+    const partialRes = await runTeamworkPipeline(partialClient, {
+      sessionID: "parent-rev-partial",
+      task: "Audit auth",
+      mode: "review",
+      storage: fakeStorage,
+    });
+
+    expect(partialRes.report).toBe("Synthesized from Reviewer");
+    expect(partialRes.gateSummary).toContain("Critic failed");
+
+    let failCounter = 0;
+    const bothFailClient: BoostSessionClient = {
+      async create() {
+        failCounter++;
+        return { id: `rev-f-${failCounter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {
+        throw new Error("worker unavailable");
+      },
+      async context() {
+        return [];
+      },
+      async generate() {
+        return { text: "review" };
+      },
+    };
+
+    await expect(
+      runTeamworkPipeline(bothFailClient, {
+        sessionID: "parent-rev-both-fail",
+        task: "Audit auth",
+        mode: "review",
+        storage: fakeStorage,
+      }),
+    ).rejects.toThrow("Both Teamwork Review Track workers failed");
+
+    const failedStates = [...store.values()].filter(
+      (v) => (v as { status?: string })?.status === "failed",
+    );
+    expect(failedStates).toHaveLength(1);
+  });
+
+  test("clamps negative maxQaRounds to 0 and classifies using rawTask without scopingContext", async () => {
+    let classifyPrompt = "";
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `clamp-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "clamp-1") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Implemented." }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nAll good." }] }];
+      },
+      async generate(input) {
+        classifyPrompt = input.prompt;
+        return { text: "swe" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-clamp",
+      task: "Implement retry backoff",
+      mode: "auto",
+      maxQaRounds: -5,
+      scopingContext: "Compare tradeoffs and review carefully",
+    });
+
+    expect(classifyPrompt).not.toContain("<scoping_context>");
+    expect(res.gateVerdict).toBe("PASS");
+    expect(res.qaRoundsExecuted).toBe(0);
+    expect(res.childSessionIDs).toHaveLength(3);
+  });
 });

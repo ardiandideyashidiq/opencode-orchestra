@@ -22,7 +22,7 @@ Tambahkan direktori plugin ini ke `opencode.jsonc` proyek atau global (`~/.confi
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "/home/rd/Projects/ai/plugin"
+    "/path/to/opencode-orchestra"
   ]
 }
 ```
@@ -33,7 +33,7 @@ Atau dengan opsi konfigurasi:
 {
   "plugins": [
     {
-      "package": "/home/rd/Projects/ai/plugin",
+      "package": "/path/to/opencode-orchestra",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -52,10 +52,10 @@ Di OpenCode TUI / App:
 /boost --investigate Telusuri kenapa request timeout melonjak di atas 2MB
 /boost --coder --rounds=2 Refactor middleware auth ke async
 
-/teamwork --swe Implementasi rate limiter dengan unit test
+/teamwork --swe --no-interview Implementasi rate limiter dengan unit test
 /teamwork --review Audit keamanan parser JWT
 /teamwork --colosseum --workers=3 Bandingkan Redis vs SQLite untuk session store
 
-/swarm --fanout --workers=3 Analisis bottleneck latency di seluruh service
+/swarm --fanout --workers=3 --worktree Analisis bottleneck latency di seluruh service
 /swarm --pipeline --workers=3 Audit dan desain ulang alur autentikasi
 ```

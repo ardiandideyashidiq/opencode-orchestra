@@ -27,6 +27,7 @@ export interface BoostSessionClient {
   }): Promise<{ id: string }>;
   prompt(input: { sessionID: string; text: string }): Promise<unknown>;
   wait(input: { sessionID: string }): Promise<void>;
+  interrupt?(input: { sessionID: string }): Promise<unknown>;
   context(input: { sessionID: string }): Promise<readonly SessionMessageLike[]>;
   generate(input: { sessionID: string; prompt: string }): Promise<{ text: string }>;
 }
@@ -107,13 +108,37 @@ export async function runIsolatedWorker(
     text: promptText,
   });
 
-  await sessionClient.wait({ sessionID: child.id });
+  if (signal) {
+    if (signal.aborted) {
+      await Promise.resolve(sessionClient.interrupt?.({ sessionID: child.id })).catch(() => {});
+      throw new Error(`${title} aborted.`);
+    }
+
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        void Promise.resolve(sessionClient.interrupt?.({ sessionID: child.id })).catch(() => {});
+        reject(new Error(`${title} aborted.`));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+
+    try {
+      await Promise.race([sessionClient.wait({ sessionID: child.id }), abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
+  } else {
+    await sessionClient.wait({ sessionID: child.id });
+  }
   throwIfAborted(signal, title);
 
   const messages = await sessionClient.context({ sessionID: child.id });
   const { text, error } = extractAssistantText(messages);
 
-  if (error && !text) {
+  if (error) {
     throw new Error(`Worker "${title}" failed: ${error}`);
   }
   if (!text) {

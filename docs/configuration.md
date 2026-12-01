@@ -8,7 +8,7 @@ Tambahkan path direktori plugin ke `opencode.jsonc` proyek atau global (`~/.conf
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "/home/rd/Projects/ai/plugin"
+    "/path/to/opencode-orchestra"
   ]
 }
 ```
@@ -20,7 +20,7 @@ Atau dengan opsi konfigurasi lengkap:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/home/rd/Projects/ai/plugin",
+      "package": "/path/to/opencode-orchestra",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,

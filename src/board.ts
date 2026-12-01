@@ -45,23 +45,39 @@ export async function readBoard(
   );
 }
 
+const boardWriteLocks = new Map<string, Promise<unknown>>();
+
 export async function postToBoard(
   storage: PluginStorage,
   boardId: string,
   entry: Omit<BoardPost, "seq" | "timestamp">,
 ): Promise<BoardPost> {
-  const existing = await readBoard(storage, boardId, 0);
-  const nextSeq =
-    existing.length > 0 ? existing[existing.length - 1].seq + 1 : 1;
-  const post: BoardPost = {
-    seq: nextSeq,
-    author: entry.author,
-    ...(entry.to ? { to: entry.to } : {}),
-    message: entry.message,
-    timestamp: Date.now(),
-  };
-  await storage.set(boardKey(boardId), [...existing, post]);
-  return post;
+  const prev = boardWriteLocks.get(boardId) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(async () => {
+    const existing = await readBoard(storage, boardId, 0);
+    const nextSeq =
+      existing.length > 0
+        ? Math.max(0, ...existing.map((p) => p.seq)) + 1
+        : 1;
+    const post: BoardPost = {
+      seq: nextSeq,
+      author: entry.author,
+      ...(entry.to ? { to: entry.to } : {}),
+      message: entry.message,
+      timestamp: Date.now(),
+    };
+    await storage.set(boardKey(boardId), [...existing, post]);
+    return post;
+  });
+
+  boardWriteLocks.set(boardId, run);
+  try {
+    return await run;
+  } finally {
+    if (boardWriteLocks.get(boardId) === run) {
+      boardWriteLocks.delete(boardId);
+    }
+  }
 }
 
 export async function saveTeamworkState(

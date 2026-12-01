@@ -29,6 +29,15 @@ describe("parseBoostArgs", () => {
     expect(parsed.modelOverride).toBeUndefined();
     expect(parsed.task).toBe("Fix race condition in cache");
   });
+
+  test("preserves multi-line and indented task text and validates numeric flags strictly", () => {
+    const parsed = parseBoostArgs(
+      "--coder --rounds=2abc Fix this:\n  line1\n    line2\n```ts\nconst x = 1;\n```",
+    );
+    expect(parsed.mode).toBe("coder");
+    expect(parsed.rounds).toBeUndefined();
+    expect(parsed.task).toBe("Fix this:\n  line1\n    line2\n```ts\nconst x = 1;\n```");
+  });
 });
 
 describe("parseModelRef", () => {
@@ -60,6 +69,15 @@ describe("extractAssistantText", () => {
       },
     ]);
     expect(result.text).toBe("part 1\n\npart 2");
+    expect(result.error).toBeUndefined();
+  });
+
+  test("skips trailing empty assistant messages when scanning backwards", () => {
+    const result = extractAssistantText([
+      { type: "assistant", content: [{ type: "text", text: "actual report" }] },
+      { type: "assistant", content: [{ type: "tool_call" }] },
+    ]);
+    expect(result.text).toBe("actual report");
     expect(result.error).toBeUndefined();
   });
 });
@@ -95,6 +113,9 @@ describe("decision parsers", () => {
     ).toBe(false);
     expect(
       parseVerificationDecision("**VERDICT: PASS**\nAll checks verified.").passed,
+    ).toBe(true);
+    expect(
+      parseVerificationDecision("Spot-check complete.\nVERDICT: **PASS**\nAll good.").passed,
     ).toBe(true);
   });
 });
@@ -315,5 +336,75 @@ describe("runBoostPipeline", () => {
     });
 
     expect(createdModels).toEqual([overrideModel, overrideModel, overrideModel]);
+  });
+
+  test("interrupts child session and settles promptly when aborted during wait", async () => {
+    const interrupted: string[] = [];
+    const controller = new AbortController();
+
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        return { id: "child-abort-wait" };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {
+        // Trigger abort while wait is still pending
+        setTimeout(() => controller.abort(), 10);
+        await new Promise(() => {});
+      },
+      async interrupt(input) {
+        interrupted.push(input.sessionID);
+      },
+      async context() {
+        return [];
+      },
+      async generate() {
+        return { text: "coder" };
+      },
+    };
+
+    await expect(
+      runBoostPipeline(fakeClient, {
+        sessionID: "parent-abort-wait",
+        task: "Long task",
+        mode: "coder",
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Boost DeepCoder L0 aborted.");
+    expect(interrupted).toEqual(["child-abort-wait"]);
+  });
+
+  test("fails worker when assistant message has an error even with partial text", async () => {
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        return { id: "child-partial-err" };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context() {
+        return [
+          {
+            type: "assistant",
+            content: [{ type: "text", text: "Starting analysis..." }],
+            error: { message: "rate limit exceeded" },
+          },
+        ];
+      },
+      async generate() {
+        return { text: "coder" };
+      },
+    };
+
+    await expect(
+      runBoostPipeline(fakeClient, {
+        sessionID: "parent-partial-err",
+        task: "Fix bug",
+        mode: "coder",
+      }),
+    ).rejects.toThrow('Worker "Boost DeepCoder L0" failed: rate limit exceeded');
   });
 });

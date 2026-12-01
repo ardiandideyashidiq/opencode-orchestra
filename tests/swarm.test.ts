@@ -315,4 +315,107 @@ describe("runSwarmPipeline", () => {
     expect(createInputs[1].location?.directory).toBe(createdWorktrees[1]);
     expect(createInputs[2].parentID).toBe("parent-sw-wt");
   });
+
+  test("cleans up provisioned worktrees if aborted during provisioning and surfaces fallback on blackboard", async () => {
+    const controller = new AbortController();
+    const removed: string[] = [];
+    const fakeClient: BoostSessionClient = {
+      async get() {
+        return { projectID: "proj-abort" };
+      },
+      async create() {
+        return { id: "never-called" };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context() {
+        return [];
+      },
+      async generate() {
+        return { text: "1. Slice A\n2. Slice B" };
+      },
+    };
+
+    await expect(
+      runSwarmPipeline(fakeClient, {
+        sessionID: "parent-wt-abort",
+        task: "Audit src",
+        mode: "fanout",
+        workers: 2,
+        useWorktree: true,
+        signal: controller.signal,
+        worktree: {
+          async create(input) {
+            if (input.name?.endsWith("-w1")) {
+              controller.abort();
+              return { directory: "/tmp/wt/w1" };
+            }
+            throw new Error("git worktree failed");
+          },
+          async remove(input) {
+            removed.push(input.directory);
+          },
+        },
+      }),
+    ).rejects.toThrow("Swarm pipeline aborted.");
+
+    expect(removed).toEqual(["/tmp/wt/w1"]);
+  });
+
+  test("pipeline mode degrades gracefully when Stage 2 Critique fails and surfaces worktree fallback", async () => {
+    let counter = 0;
+    const removed: string[] = [];
+    const fakeClient: BoostSessionClient = {
+      async get() {
+        return { projectID: "proj-deg" };
+      },
+      async create() {
+        counter++;
+        return { id: `deg-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait(input) {
+        if (input.sessionID === "deg-3") {
+          throw new Error("critique worker crashed");
+        }
+      },
+      async context(input) {
+        if (input.sessionID === "deg-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Degraded Pipeline Synthesis" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: `OK ${input.sessionID}` }] }];
+      },
+      async generate() {
+        return { text: "1. Slice A\n2. Slice B" };
+      },
+    };
+
+    const res = await runSwarmPipeline(fakeClient, {
+      sessionID: "parent-sw-deg",
+      task: "Audit src",
+      mode: "pipeline",
+      workers: 2,
+      useWorktree: true,
+      worktree: {
+        async create(input) {
+          if (input.name?.endsWith("-w2")) {
+            throw new Error("worktree limit reached");
+          }
+          return { directory: `/tmp/wt/${input.name}` };
+        },
+        async remove(input) {
+          removed.push(input.directory);
+        },
+      },
+    });
+
+    expect(res.report).toBe("Degraded Pipeline Synthesis");
+    expect(res.blackboard).toContain("Failed (continuing to Synthesizer): critique worker crashed");
+    expect(res.blackboard).toContain("_(shared workspace fallback)_");
+    expect(removed).toHaveLength(1);
+  });
 });

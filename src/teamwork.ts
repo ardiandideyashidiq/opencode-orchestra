@@ -319,6 +319,7 @@ export async function runTeamworkPipeline(
     }
   };
 
+  const clampedMaxQaRounds = Math.max(0, Math.min(3, Math.floor(maxQaRounds)));
   const childSessionIDs: string[] = [];
 
   throwIfAborted(signal, "Teamwork pipeline");
@@ -326,219 +327,284 @@ export async function runTeamworkPipeline(
   const mode = await resolveTeamworkMode(
     sessionClient,
     sessionID,
-    task,
+    rawTask,
     requestedMode,
   );
   throwIfAborted(signal, "Teamwork pipeline");
   await persist(mode, "running", [{ name: "track_selected", status: "done" }]);
 
-  if (mode === "review") {
-    await onProgress?.(
-      "Teamwork Review Track: Dispatching parallel Reviewer & Critic...",
-    );
-    const [reviewerRes, criticRes] = await Promise.all([
-      runIsolatedWorker(
-        sessionClient,
-        sessionID,
-        "Teamwork Reviewer",
-        buildTeamworkReviewTrackPrompt(task, "reviewer"),
-        modelOverride,
-        signal,
-      ),
-      runIsolatedWorker(
-        sessionClient,
-        sessionID,
-        "Teamwork Critic",
-        buildTeamworkReviewTrackPrompt(task, "critic"),
-        modelOverride,
-        signal,
-      ),
-    ]);
-    childSessionIDs.push(reviewerRes.sessionID, criticRes.sessionID);
-
-    await onProgress?.(
-      "Teamwork Review Track: Synthesizing executive summary...",
-    );
-    const synthRes = await runIsolatedWorker(
-      sessionClient,
-      sessionID,
-      "Teamwork Track Synthesizer",
-      buildTeamworkSynthesizerPrompt(task, reviewerRes.text, criticRes.text),
-      modelOverride,
-      signal,
-    );
-    childSessionIDs.push(synthRes.sessionID);
-
-    await persist(mode, "completed", [
-      { name: "parallel_review", status: "done" },
-      { name: "synthesis", status: "done" },
-    ]);
-
-    return {
-      runId,
-      mode,
-      qaRoundsExecuted: 0,
-      childSessionIDs,
-      report: synthRes.text,
-      gateVerdict: "N/A",
-      gateSummary: "Review track completed with parallel Reviewer + Critic + Track Synthesizer.",
-    };
-  }
-
-  if (mode === "colosseum") {
-    const contenderCount = Math.max(2, Math.min(5, Math.floor(workers)));
-    await onProgress?.(
-      `Teamwork Colosseum: Dispatching ${contenderCount} competing contenders in parallel...`,
-    );
-
-    const contenderResults = await Promise.all(
-      Array.from({ length: contenderCount }, (_, idx) =>
+  try {
+    if (mode === "review") {
+      await onProgress?.(
+        "Teamwork Review Track: Dispatching parallel Reviewer & Critic...",
+      );
+      const [reviewerSettled, criticSettled] = await Promise.allSettled([
         runIsolatedWorker(
           sessionClient,
           sessionID,
-          `Teamwork Colosseum Contender #${idx + 1}`,
-          buildTeamworkColosseumWorkerPrompt(task, idx + 1, contenderCount),
+          "Teamwork Reviewer",
+          buildTeamworkReviewTrackPrompt(task, "reviewer"),
           modelOverride,
           signal,
         ),
-      ),
-    );
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          "Teamwork Critic",
+          buildTeamworkReviewTrackPrompt(task, "critic"),
+          modelOverride,
+          signal,
+        ),
+      ]);
+      throwIfAborted(signal, "Teamwork pipeline");
 
-    for (const res of contenderResults) {
-      childSessionIDs.push(res.sessionID);
+      if (
+        reviewerSettled.status === "rejected" &&
+        criticSettled.status === "rejected"
+      ) {
+        const revErr =
+          reviewerSettled.reason instanceof Error
+            ? reviewerSettled.reason.message
+            : String(reviewerSettled.reason);
+        const critErr =
+          criticSettled.reason instanceof Error
+            ? criticSettled.reason.message
+            : String(criticSettled.reason);
+        throw new Error(
+          `Both Teamwork Review Track workers failed: Reviewer: ${revErr}; Critic: ${critErr}`,
+        );
+      }
+
+      if (reviewerSettled.status === "fulfilled") {
+        childSessionIDs.push(reviewerSettled.value.sessionID);
+      }
+      if (criticSettled.status === "fulfilled") {
+        childSessionIDs.push(criticSettled.value.sessionID);
+      }
+
+      const reviewerText =
+        reviewerSettled.status === "fulfilled"
+          ? reviewerSettled.value.text
+          : `[Reviewer failed: ${reviewerSettled.reason instanceof Error ? reviewerSettled.reason.message : String(reviewerSettled.reason)}]`;
+      const criticText =
+        criticSettled.status === "fulfilled"
+          ? criticSettled.value.text
+          : `[Critic failed: ${criticSettled.reason instanceof Error ? criticSettled.reason.message : String(criticSettled.reason)}]`;
+
+      await onProgress?.(
+        "Teamwork Review Track: Synthesizing executive summary...",
+      );
+      const synthRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Track Synthesizer",
+        buildTeamworkSynthesizerPrompt(task, reviewerText, criticText),
+        modelOverride,
+        signal,
+      );
+      childSessionIDs.push(synthRes.sessionID);
+
+      await persist(mode, "completed", [
+        { name: "parallel_review", status: "done" },
+        { name: "synthesis", status: "done" },
+      ]);
+
+      const partialNote =
+        reviewerSettled.status === "rejected"
+          ? " (Reviewer failed; synthesized from Critic only)"
+          : criticSettled.status === "rejected"
+            ? " (Critic failed; synthesized from Reviewer only)"
+            : "";
+
+      return {
+        runId,
+        mode,
+        qaRoundsExecuted: 0,
+        childSessionIDs,
+        report: synthRes.text,
+        gateVerdict: "N/A",
+        gateSummary: `Review track completed with parallel Reviewer + Critic + Track Synthesizer.${partialNote}`,
+      };
     }
 
-    await onProgress?.("Teamwork Colosseum: Judge evaluating proposals...");
-    const judgeRes = await runIsolatedWorker(
+    if (mode === "colosseum") {
+      const contenderCount = Math.max(2, Math.min(5, Math.floor(workers)));
+      await onProgress?.(
+        `Teamwork Colosseum: Dispatching ${contenderCount} competing contenders in parallel...`,
+      );
+
+      const contenderSettled = await Promise.allSettled(
+        Array.from({ length: contenderCount }, (_, idx) =>
+          runIsolatedWorker(
+            sessionClient,
+            sessionID,
+            `Teamwork Colosseum Contender #${idx + 1}`,
+            buildTeamworkColosseumWorkerPrompt(task, idx + 1, contenderCount),
+            modelOverride,
+            signal,
+          ),
+        ),
+      );
+      throwIfAborted(signal, "Teamwork pipeline");
+
+      const proposals: Array<{ label: string; report: string }> = [];
+      const failedContenders: string[] = [];
+
+      contenderSettled.forEach((res, idx) => {
+        if (res.status === "fulfilled") {
+          childSessionIDs.push(res.value.sessionID);
+          proposals.push({
+            label: `Contender #${idx + 1}`,
+            report: res.value.text,
+          });
+        } else {
+          const msg =
+            res.reason instanceof Error ? res.reason.message : String(res.reason);
+          failedContenders.push(`Contender #${idx + 1}: ${msg}`);
+        }
+      });
+
+      if (proposals.length === 0) {
+        throw new Error(
+          `All ${contenderCount} Teamwork Colosseum contenders failed: ${failedContenders.join("; ")}`,
+        );
+      }
+
+      await onProgress?.("Teamwork Colosseum: Judge evaluating proposals...");
+      const judgeRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Colosseum Judge",
+        buildTeamworkJudgePrompt(task, proposals),
+        modelOverride,
+        signal,
+      );
+      childSessionIDs.push(judgeRes.sessionID);
+
+      await persist(mode, "completed", [
+        { name: "contenders", status: "done" },
+        { name: "judge", status: "done" },
+      ]);
+
+      return {
+        runId,
+        mode,
+        qaRoundsExecuted: 0,
+        childSessionIDs,
+        report: judgeRes.text,
+        gateVerdict: "N/A",
+        gateSummary: `Colosseum evaluated ${proposals.length}/${contenderCount} independent proposals via Teamwork Judge.${failedContenders.length > 0 ? ` (${failedContenders.length} failed)` : ""}`,
+      };
+    }
+
+    // Default: SWE Light Track (Implementer -> Parallel Reviewer + Critic Gate -> QA Fix Loop)
+    await onProgress?.("Teamwork SWE: Dispatching Implementer...");
+    const implRes = await runIsolatedWorker(
       sessionClient,
       sessionID,
-      "Teamwork Colosseum Judge",
-      buildTeamworkJudgePrompt(
-        task,
-        contenderResults.map((r, i) => ({
-          label: `Contender #${i + 1}`,
-          report: r.text,
-        })),
-      ),
+      "Teamwork Implementer",
+      buildTeamworkImplementerPrompt(task),
       modelOverride,
       signal,
     );
-    childSessionIDs.push(judgeRes.sessionID);
+    childSessionIDs.push(implRes.sessionID);
 
-    await persist(mode, "completed", [
-      { name: "contenders", status: "done" },
-      { name: "judge", status: "done" },
+    let currentReport = implRes.text;
+    let qaRoundsExecuted = 0;
+    let gateVerdict: "PASS" | "FAIL" = "FAIL";
+    let gateSummary = "";
+
+    for (let attempt = 0; attempt <= clampedMaxQaRounds; attempt++) {
+      await onProgress?.(
+        `Teamwork SWE: Running parallel Gate Reviewer & Critic (check #${attempt + 1})...`,
+      );
+
+      const [reviewerRes, criticRes] = await Promise.all([
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          `Teamwork Gate Reviewer #${attempt + 1}`,
+          buildTeamworkReviewerPrompt(task, currentReport),
+          modelOverride,
+          signal,
+        ),
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          `Teamwork Critic #${attempt + 1}`,
+          buildTeamworkCriticPrompt(task, currentReport),
+          modelOverride,
+          signal,
+        ),
+      ]);
+      childSessionIDs.push(reviewerRes.sessionID, criticRes.sessionID);
+
+      const revDecision = parseVerificationDecision(reviewerRes.text);
+      const critDecision = parseVerificationDecision(criticRes.text);
+      gateSummary = [
+        `### Gate Reviewer (${revDecision.passed ? "PASS" : "FAIL"})`,
+        revDecision.reason,
+        "",
+        `### Critic (${critDecision.passed ? "PASS" : "FAIL"})`,
+        critDecision.reason,
+      ].join("\n");
+
+      if (revDecision.passed && critDecision.passed) {
+        gateVerdict = "PASS";
+        break;
+      }
+
+      gateVerdict = "FAIL";
+      if (attempt < clampedMaxQaRounds) {
+        qaRoundsExecuted++;
+        await onProgress?.(
+          `Teamwork SWE: Gate found defects; running QA Fix Round #${qaRoundsExecuted}...`,
+        );
+        const qaRes = await runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          `Teamwork QA #${qaRoundsExecuted}`,
+          buildTeamworkQaPrompt(
+            task,
+            currentReport,
+            reviewerRes.text,
+            criticRes.text,
+            qaRoundsExecuted,
+          ),
+          modelOverride,
+          signal,
+        );
+        childSessionIDs.push(qaRes.sessionID);
+        currentReport = qaRes.text;
+      }
+    }
+
+    await persist(mode, gateVerdict === "PASS" ? "completed" : "failed", [
+      { name: "implementer", status: "done" },
+      {
+        name: "qa_gate",
+        status: gateVerdict === "PASS" ? "done" : "failed",
+        summary: `${qaRoundsExecuted} QA round(s)`,
+      },
     ]);
 
     return {
       runId,
       mode,
-      qaRoundsExecuted: 0,
+      qaRoundsExecuted,
       childSessionIDs,
-      report: judgeRes.text,
-      gateVerdict: "N/A",
-      gateSummary: `Colosseum evaluated ${contenderCount} independent proposals via Teamwork Judge.`,
+      report: currentReport,
+      gateVerdict,
+      gateSummary,
     };
-  }
-
-  // Default: SWE Light Track (Implementer -> Parallel Reviewer + Critic Gate -> QA Fix Loop)
-  await onProgress?.("Teamwork SWE: Dispatching Implementer...");
-  const implRes = await runIsolatedWorker(
-    sessionClient,
-    sessionID,
-    "Teamwork Implementer",
-    buildTeamworkImplementerPrompt(task),
-    modelOverride,
-    signal,
-  );
-  childSessionIDs.push(implRes.sessionID);
-
-  let currentReport = implRes.text;
-  let qaRoundsExecuted = 0;
-  let gateVerdict: "PASS" | "FAIL" = "FAIL";
-  let gateSummary = "";
-
-  for (let attempt = 0; attempt <= maxQaRounds; attempt++) {
-    await onProgress?.(
-      `Teamwork SWE: Running parallel Gate Reviewer & Critic (check #${attempt + 1})...`,
-    );
-
-    const [reviewerRes, criticRes] = await Promise.all([
-      runIsolatedWorker(
-        sessionClient,
-        sessionID,
-        `Teamwork Gate Reviewer #${attempt + 1}`,
-        buildTeamworkReviewerPrompt(task, currentReport),
-        modelOverride,
-        signal,
-      ),
-      runIsolatedWorker(
-        sessionClient,
-        sessionID,
-        `Teamwork Critic #${attempt + 1}`,
-        buildTeamworkCriticPrompt(task, currentReport),
-        modelOverride,
-        signal,
-      ),
+  } catch (err) {
+    await persist(mode, "failed", [
+      {
+        name: "execution",
+        status: "failed",
+        summary: err instanceof Error ? err.message : String(err),
+      },
     ]);
-    childSessionIDs.push(reviewerRes.sessionID, criticRes.sessionID);
-
-    const revDecision = parseVerificationDecision(reviewerRes.text);
-    const critDecision = parseVerificationDecision(criticRes.text);
-    gateSummary = [
-      `### Gate Reviewer (${revDecision.passed ? "PASS" : "FAIL"})`,
-      revDecision.reason,
-      "",
-      `### Critic (${critDecision.passed ? "PASS" : "FAIL"})`,
-      critDecision.reason,
-    ].join("\n");
-
-    if (revDecision.passed && critDecision.passed) {
-      gateVerdict = "PASS";
-      break;
-    }
-
-    gateVerdict = "FAIL";
-    if (attempt < maxQaRounds) {
-      qaRoundsExecuted++;
-      await onProgress?.(
-        `Teamwork SWE: Gate found defects; running QA Fix Round #${qaRoundsExecuted}...`,
-      );
-      const qaRes = await runIsolatedWorker(
-        sessionClient,
-        sessionID,
-        `Teamwork QA #${qaRoundsExecuted}`,
-        buildTeamworkQaPrompt(
-          task,
-          currentReport,
-          reviewerRes.text,
-          criticRes.text,
-          qaRoundsExecuted,
-        ),
-        modelOverride,
-        signal,
-      );
-      childSessionIDs.push(qaRes.sessionID);
-      currentReport = qaRes.text;
-    }
+    throw err;
   }
-
-  await persist(mode, gateVerdict === "PASS" ? "completed" : "failed", [
-    { name: "implementer", status: "done" },
-    {
-      name: "qa_gate",
-      status: gateVerdict === "PASS" ? "done" : "failed",
-      summary: `${qaRoundsExecuted} QA round(s)`,
-    },
-  ]);
-
-  return {
-    runId,
-    mode,
-    qaRoundsExecuted,
-    childSessionIDs,
-    report: currentReport,
-    gateVerdict,
-    gateSummary,
-  };
 }

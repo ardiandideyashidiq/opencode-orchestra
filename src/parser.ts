@@ -36,58 +36,104 @@ export function parseModelRef(spec: string | undefined): ModelRef | undefined {
   };
 }
 
+function parseStrictInt(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw)) return undefined;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
+function consumeLeadingFlags(
+  raw: string,
+  onFlag: (
+    tok: string,
+    peekNext: () => string | undefined,
+    consumeNext: () => string,
+  ) => boolean,
+): string {
+  const len = raw.length;
+  const skipWs = (i: number): number => {
+    let idx = i;
+    while (idx < len && /\s/.test(raw[idx])) idx++;
+    return idx;
+  };
+  const readToken = (
+    i: number,
+  ): { token: string; start: number; end: number } | undefined => {
+    const start = skipWs(i);
+    if (start >= len) return undefined;
+    let end = start;
+    while (end < len && !/\s/.test(raw[end])) end++;
+    return { token: raw.slice(start, end), start, end };
+  };
+
+  let pos = 0;
+  while (pos < len) {
+    const cur = readToken(pos);
+    if (!cur) return "";
+    if (cur.token === "--") {
+      pos = cur.end;
+      break;
+    }
+    let nextPos = cur.end;
+    const peekNext = () => readToken(nextPos)?.token;
+    const consumeNext = () => {
+      const next = readToken(nextPos)!;
+      nextPos = next.end;
+      return next.token;
+    };
+    if (onFlag(cur.token, peekNext, consumeNext)) {
+      pos = nextPos;
+      continue;
+    }
+    pos = cur.start;
+    break;
+  }
+
+  return raw.slice(pos).trim();
+}
+
 export function parseBoostArgs(raw: string): ParsedBoostArgs {
   let mode: BoostMode = "auto";
   let rounds: number | undefined;
   let modelOverride: ModelRef | undefined;
 
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  const remaining: string[] = [];
-  let parsingFlags = true;
-
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (parsingFlags && tok === "--") {
-      parsingFlags = false;
-      continue;
-    }
-    if (parsingFlags && (tok === "--investigate" || tok === "-i")) {
+  const task = consumeLeadingFlags(raw, (tok, peekNext, consumeNext) => {
+    if (tok === "--investigate" || tok === "-i") {
       mode = "investigate";
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--coder" || tok === "-c")) {
+    if (tok === "--coder" || tok === "-c") {
       mode = "coder";
-      continue;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--rounds=")) {
-      const n = Number.parseInt(tok.slice("--rounds=".length), 10);
-      if (Number.isFinite(n) && n >= 0 && n <= 5) rounds = n;
-      continue;
+    if (tok.startsWith("--rounds=")) {
+      const n = parseStrictInt(tok.slice("--rounds=".length));
+      if (n !== undefined && n >= 0 && n <= 5) rounds = n;
+      return true;
     }
-    if (parsingFlags && (tok === "--rounds" || tok === "-r") && i + 1 < tokens.length) {
-      const n = Number.parseInt(tokens[++i], 10);
-      if (Number.isFinite(n) && n >= 0 && n <= 5) rounds = n;
-      continue;
+    if ((tok === "--rounds" || tok === "-r") && peekNext() !== undefined) {
+      const n = parseStrictInt(consumeNext());
+      if (n !== undefined && n >= 0 && n <= 5) rounds = n;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--model=")) {
+    if (tok.startsWith("--model=")) {
       const parsed = parseModelRef(tok.slice("--model=".length));
       if (parsed) modelOverride = parsed;
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--model" || tok === "-m") && i + 1 < tokens.length) {
-      const parsed = parseModelRef(tokens[++i]);
+    if ((tok === "--model" || tok === "-m") && peekNext() !== undefined) {
+      const parsed = parseModelRef(consumeNext());
       if (parsed) modelOverride = parsed;
-      continue;
+      return true;
     }
-    parsingFlags = false;
-    remaining.push(tok);
-  }
+    return false;
+  });
 
   return {
     mode,
     rounds,
     modelOverride,
-    task: remaining.join(" ").trim(),
+    task,
   };
 }
 
@@ -111,6 +157,10 @@ export function extractAssistantText(messages: readonly SessionMessageLike[]): {
       } else {
         errorText = String(msg.error);
       }
+    }
+
+    if (textParts.length === 0 && !errorText) {
+      continue;
     }
 
     return {
@@ -153,6 +203,7 @@ export function parseVerificationDecision(output: string): {
   const trimmed = output.trim();
   const firstLine = trimmed.split(/\r?\n/, 1)[0] ?? "";
   const firstLineClean = firstLine.replace(/[*`_]/g, "").trim();
+  const cleaned = trimmed.replace(/[*`_]/g, "");
 
   if (/\bVERDICT:\s*FAIL\b/i.test(firstLineClean)) {
     return { passed: false, reason: trimmed };
@@ -160,10 +211,10 @@ export function parseVerificationDecision(output: string): {
   if (/\bVERDICT:\s*PASS\b/i.test(firstLineClean)) {
     return { passed: true, reason: trimmed };
   }
-  if (/\bVERDICT:\s*FAIL\b/i.test(trimmed)) {
+  if (/\bVERDICT:\s*FAIL\b/i.test(cleaned)) {
     return { passed: false, reason: trimmed };
   }
-  if (/\bVERDICT:\s*PASS\b/i.test(trimmed)) {
+  if (/\bVERDICT:\s*PASS\b/i.test(cleaned)) {
     return { passed: true, reason: trimmed };
   }
   if (/\bFAIL\b/i.test(firstLineClean) && !/\bPASS\b/i.test(firstLineClean)) {
@@ -194,72 +245,62 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
   let skipInterview = false;
   let modelOverride: ModelRef | undefined;
 
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  const remaining: string[] = [];
-  let parsingFlags = true;
-
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (parsingFlags && tok === "--") {
-      parsingFlags = false;
-      continue;
-    }
-    if (parsingFlags && (tok === "--swe" || tok === "-s")) {
+  const task = consumeLeadingFlags(raw, (tok, peekNext, consumeNext) => {
+    if (tok === "--swe" || tok === "-s") {
       mode = "swe";
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--review" || tok === "-r")) {
+    if (tok === "--review" || tok === "-r") {
       mode = "review";
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--colosseum" || tok === "-c")) {
+    if (tok === "--colosseum" || tok === "-c") {
       mode = "colosseum";
-      continue;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--mode=")) {
+    if (tok.startsWith("--mode=")) {
       const m = tok.slice("--mode=".length).toLowerCase();
       if (m === "auto" || m === "swe" || m === "review" || m === "colosseum") {
         mode = m;
       }
-      continue;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--qa-rounds=")) {
-      const n = Number.parseInt(tok.slice("--qa-rounds=".length), 10);
-      if (Number.isFinite(n) && n >= 0 && n <= 3) qaRounds = n;
-      continue;
+    if (tok.startsWith("--qa-rounds=")) {
+      const n = parseStrictInt(tok.slice("--qa-rounds=".length));
+      if (n !== undefined && n >= 0 && n <= 3) qaRounds = n;
+      return true;
     }
-    if (parsingFlags && tok === "--qa-rounds" && i + 1 < tokens.length) {
-      const n = Number.parseInt(tokens[++i], 10);
-      if (Number.isFinite(n) && n >= 0 && n <= 3) qaRounds = n;
-      continue;
+    if (tok === "--qa-rounds" && peekNext() !== undefined) {
+      const n = parseStrictInt(consumeNext());
+      if (n !== undefined && n >= 0 && n <= 3) qaRounds = n;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--workers=")) {
-      const n = Number.parseInt(tok.slice("--workers=".length), 10);
-      if (Number.isFinite(n) && n >= 2 && n <= 5) workers = n;
-      continue;
+    if (tok.startsWith("--workers=")) {
+      const n = parseStrictInt(tok.slice("--workers=".length));
+      if (n !== undefined && n >= 2 && n <= 5) workers = n;
+      return true;
     }
-    if (parsingFlags && (tok === "--workers" || tok === "-w") && i + 1 < tokens.length) {
-      const n = Number.parseInt(tokens[++i], 10);
-      if (Number.isFinite(n) && n >= 2 && n <= 5) workers = n;
-      continue;
+    if ((tok === "--workers" || tok === "-w") && peekNext() !== undefined) {
+      const n = parseStrictInt(consumeNext());
+      if (n !== undefined && n >= 2 && n <= 5) workers = n;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--model=")) {
+    if (tok.startsWith("--model=")) {
       const parsed = parseModelRef(tok.slice("--model=".length));
       if (parsed) modelOverride = parsed;
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--no-interview" || tok === "--skip-interview")) {
+    if (tok === "--no-interview" || tok === "--skip-interview") {
       skipInterview = true;
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--model" || tok === "-m") && i + 1 < tokens.length) {
-      const parsed = parseModelRef(tokens[++i]);
+    if ((tok === "--model" || tok === "-m") && peekNext() !== undefined) {
+      const parsed = parseModelRef(consumeNext());
       if (parsed) modelOverride = parsed;
-      continue;
+      return true;
     }
-    parsingFlags = false;
-    remaining.push(tok);
-  }
+    return false;
+  });
 
   return {
     mode,
@@ -267,7 +308,7 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
     workers,
     skipInterview,
     modelOverride,
-    task: remaining.join(" ").trim(),
+    task,
   };
 }
 
@@ -311,65 +352,55 @@ export function parseSwarmArgs(raw: string): ParsedSwarmArgs {
   let useWorktree = false;
   let modelOverride: ModelRef | undefined;
 
-  const tokens = raw.trim().split(/\s+/).filter(Boolean);
-  const remaining: string[] = [];
-  let parsingFlags = true;
-
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (parsingFlags && tok === "--") {
-      parsingFlags = false;
-      continue;
-    }
-    if (parsingFlags && (tok === "--fanout" || tok === "-f")) {
+  const task = consumeLeadingFlags(raw, (tok, peekNext, consumeNext) => {
+    if (tok === "--fanout" || tok === "-f") {
       mode = "fanout";
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--pipeline" || tok === "-p")) {
+    if (tok === "--pipeline" || tok === "-p") {
       mode = "pipeline";
-      continue;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--mode=")) {
+    if (tok.startsWith("--mode=")) {
       const m = tok.slice("--mode=".length).toLowerCase();
       if (m === "auto" || m === "fanout" || m === "pipeline") {
         mode = m;
       }
-      continue;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--workers=")) {
-      const n = Number.parseInt(tok.slice("--workers=".length), 10);
-      if (Number.isFinite(n) && n >= 2 && n <= 6) workers = n;
-      continue;
+    if (tok.startsWith("--workers=")) {
+      const n = parseStrictInt(tok.slice("--workers=".length));
+      if (n !== undefined && n >= 2 && n <= 6) workers = n;
+      return true;
     }
-    if (parsingFlags && (tok === "--workers" || tok === "-w") && i + 1 < tokens.length) {
-      const n = Number.parseInt(tokens[++i], 10);
-      if (Number.isFinite(n) && n >= 2 && n <= 6) workers = n;
-      continue;
+    if ((tok === "--workers" || tok === "-w") && peekNext() !== undefined) {
+      const n = parseStrictInt(consumeNext());
+      if (n !== undefined && n >= 2 && n <= 6) workers = n;
+      return true;
     }
-    if (parsingFlags && (tok === "--worktree" || tok === "--share")) {
+    if (tok === "--worktree" || tok === "--share") {
       useWorktree = true;
-      continue;
+      return true;
     }
-    if (parsingFlags && tok.startsWith("--model=")) {
+    if (tok.startsWith("--model=")) {
       const parsed = parseModelRef(tok.slice("--model=".length));
       if (parsed) modelOverride = parsed;
-      continue;
+      return true;
     }
-    if (parsingFlags && (tok === "--model" || tok === "-m") && i + 1 < tokens.length) {
-      const parsed = parseModelRef(tokens[++i]);
+    if ((tok === "--model" || tok === "-m") && peekNext() !== undefined) {
+      const parsed = parseModelRef(consumeNext());
       if (parsed) modelOverride = parsed;
-      continue;
+      return true;
     }
-    parsingFlags = false;
-    remaining.push(tok);
-  }
+    return false;
+  });
 
   return {
     mode,
     workers,
     useWorktree,
     modelOverride,
-    task: remaining.join(" ").trim(),
+    task,
   };
 }
 

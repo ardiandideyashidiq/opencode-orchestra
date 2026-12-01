@@ -1,8 +1,11 @@
 {
   "name": "opencode-orchestra",
   "version": "1.0.0",
-  "description": "Model-agnostic multi-agent deep reasoning (/boost) plugin for OpenCode, reverse-engineered from Antigravity's owl/DeepCoder/DeepInvestigator pipeline.",
+  "description": "Model-agnostic multi-agent orchestration (/boost, /teamwork, /swarm) plugin for OpenCode V2.",
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
