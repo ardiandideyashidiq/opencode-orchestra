@@ -1,0 +1,352 @@
+import { describe, expect, test } from "bun:test";
+import { postToBoard, readBoard, type PluginStorage } from "../src/board.js";
+import plugin from "../src/index.js";
+import type { BoostSessionClient } from "../src/pipeline.js";
+import { runSwarmPipeline } from "../src/swarm.js";
+import { runTeamworkPipeline } from "../src/teamwork.js";
+
+function createMemoryStorage(): PluginStorage {
+  const map = new Map<string, unknown>();
+  return {
+    async get(key) {
+      return map.get(key);
+    },
+    async set(key, value) {
+      map.set(key, value);
+    },
+    async remove(key) {
+      map.delete(key);
+    },
+  };
+}
+
+describe("Shared Board Contract (src/board.ts)", () => {
+  test("assigns monotonic seq numbers and filters readBoard strictly by afterSeq", async () => {
+    const storage = createMemoryStorage();
+    const p1 = await postToBoard(storage, "b1", {
+      author: "coordinator",
+      to: "all",
+      message: "Start",
+    });
+    const p2 = await postToBoard(storage, "b1", {
+      author: "worker-1",
+      message: "Found auth bug",
+    });
+    const p3 = await postToBoard(storage, "b1", {
+      author: "worker-2",
+      to: "worker-1",
+      message: "Confirmed in middleware",
+    });
+
+    expect([p1.seq, p2.seq, p3.seq]).toEqual([1, 2, 3]);
+    expect(await readBoard(storage, "b1", 0)).toHaveLength(3);
+    const delta = await readBoard(storage, "b1", 1);
+    expect(delta.map((p) => p.seq)).toEqual([2, 3]);
+    expect(delta[1].to).toBe("worker-1");
+    expect(await readBoard(storage, "b1", 3)).toEqual([]);
+  });
+
+  test("returns empty array when storage contains missing or non-array data", async () => {
+    const storage = createMemoryStorage();
+    expect(await readBoard(storage, "missing")).toEqual([]);
+    await storage.set("swarm:board:corrupt", { invalid: true });
+    expect(await readBoard(storage, "corrupt")).toEqual([]);
+  });
+});
+
+describe("Swarm Worktree & Board Reliability (src/swarm.ts)", () => {
+  test("falls back to shared workspace when worktree.create throws", async () => {
+    const createInputs: Array<{ parentID?: string; location?: { directory: string } }> = [];
+    let counter = 0;
+
+    const fakeClient: BoostSessionClient = {
+      async get() {
+        return { projectID: "proj-1" };
+      },
+      async create(input) {
+        counter++;
+        createInputs.push({ parentID: input.parentID, location: input.location });
+        return { id: `fb-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context() {
+        return [{ type: "assistant", content: [{ type: "text", text: "Worker ok" }] }];
+      },
+      async generate() {
+        return { text: "1. Slice A\n2. Slice B" };
+      },
+    };
+
+    const res = await runSwarmPipeline(fakeClient, {
+      sessionID: "parent-fb",
+      task: "Audit files",
+      mode: "fanout",
+      workers: 2,
+      useWorktree: true,
+      worktree: {
+        async create() {
+          throw new Error("git worktree unsupported");
+        },
+        async remove() {
+          throw new Error("should not be called when 0 worktrees created");
+        },
+      },
+    });
+
+    expect(res.worktreesUsed).toBe(0);
+    expect(res.succeededWorkers).toBe(2);
+    expect(createInputs[0].parentID).toBe("parent-fb");
+    expect(createInputs[0].location).toBeUndefined();
+  });
+
+  test("cleans up created worktrees even when all workers fail", async () => {
+    const removed: string[] = [];
+    let counter = 0;
+
+    const fakeClient: BoostSessionClient = {
+      async get() {
+        return { projectID: "proj-1" };
+      },
+      async create() {
+        counter++;
+        return { id: `fail-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait(input) {
+        throw new Error(`${input.sessionID} failed`);
+      },
+      async context() {
+        return [];
+      },
+      async generate() {
+        return { text: "1. Slice A\n2. Slice B" };
+      },
+    };
+
+    await expect(
+      runSwarmPipeline(fakeClient, {
+        sessionID: "parent-clean",
+        task: "Audit files",
+        mode: "fanout",
+        workers: 2,
+        useWorktree: true,
+        worktree: {
+          async create(input) {
+            return { directory: `/tmp/wt/${input.name}` };
+          },
+          async remove(input) {
+            removed.push(input.directory);
+          },
+        },
+      }),
+    ).rejects.toThrow("All 2 Swarm Workers failed");
+
+    expect(removed).toHaveLength(2);
+  });
+
+  test("passes peer board posts into Synthesizer <shared_board_log>", async () => {
+    const storage = createMemoryStorage();
+    const prompts: string[] = [];
+    let counter = 0;
+
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `bd-${counter}` };
+      },
+      async prompt(input) {
+        prompts.push(input.text);
+        // Simulate worker-1 posting to the shared board during execution
+        if (input.sessionID === "bd-1") {
+          const match = /boardId="([^"]+)"/.exec(input.text);
+          if (match) {
+            await postToBoard(storage, match[1], {
+              author: "worker-1",
+              to: "all",
+              message: "Cache key collision in session.ts:42",
+            });
+          }
+        }
+        return {};
+      },
+      async wait() {},
+      async context() {
+        return [{ type: "assistant", content: [{ type: "text", text: "Done" }] }];
+      },
+      async generate() {
+        return { text: "1. Slice A\n2. Slice B" };
+      },
+    };
+
+    const res = await runSwarmPipeline(fakeClient, {
+      sessionID: "parent-bd",
+      task: "Inspect cache",
+      mode: "fanout",
+      workers: 2,
+      storage,
+    });
+
+    expect(res.boardPostsCount).toBe(2);
+    const synthPrompt = prompts[prompts.length - 1];
+    expect(synthPrompt).toContain("<shared_board_log>");
+    expect(synthPrompt).toContain("Cache key collision in session.ts:42");
+  });
+});
+
+describe("Teamwork Storage Fault Tolerance (src/teamwork.ts)", () => {
+  test("completes pipeline even when storage.set throws", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `tw-err-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "tw-err-2" || input.sessionID === "tw-err-3") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nOk" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "Implemented" }] }];
+      },
+      async generate() {
+        return { text: "swe" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-tw-err",
+      task: "Add validation",
+      mode: "swe",
+      storage: {
+        async get() {
+          return undefined;
+        },
+        async set() {
+          throw new Error("disk full");
+        },
+        async remove() {},
+      },
+    });
+
+    expect(res.gateVerdict).toBe("PASS");
+    expect(res.report).toBe("Implemented");
+  });
+});
+
+describe("Plugin Wiring Contract (src/index.ts)", () => {
+  test("registers commands, tools, scoping interview prompt, worktree flag, and board tools", async () => {
+    const commands = new Map<string, { execute: (input: any) => Promise<void> }>();
+    const tools = new Map<string, { execute: (input: any, ctx: any) => Promise<any> }>();
+    const prompted: Array<{ sessionID: string; text: string }> = [];
+    let commandReloaded = false;
+    let toolReloaded = false;
+    const storage = createMemoryStorage();
+
+    const fakeCtx: any = {
+      options: {},
+      location: { directory: "/tmp/proj" },
+      storage,
+      worktree: {
+        async create() {
+          return { directory: "/tmp/wt" };
+        },
+        async remove() {},
+      },
+      session: {
+        async prompt(input: { sessionID: string; text: string }) {
+          prompted.push({ sessionID: input.sessionID, text: input.text });
+          return {};
+        },
+      },
+      command: {
+        async transform(cb: (editor: any) => void) {
+          cb({
+            add(def: { name: string; execute: (input: any) => Promise<void> }) {
+              commands.set(def.name, def);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+        async reload() {
+          commandReloaded = true;
+        },
+      },
+      tool: {
+        async transform(cb: (editor: any) => void) {
+          cb({
+            add(def: { name: string; execute: (input: any, ctx: any) => Promise<any> }) {
+              tools.set(def.name, def);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+        async reload() {
+          toolReloaded = true;
+        },
+      },
+    };
+
+    await plugin.setup(fakeCtx);
+
+    expect(commandReloaded).toBe(true);
+    expect(toolReloaded).toBe(true);
+    expect([...commands.keys()].sort()).toEqual(["boost", "swarm", "teamwork"]);
+    expect([...tools.keys()].sort()).toEqual([
+      "boost",
+      "swarm",
+      "swarm_board_post",
+      "swarm_board_read",
+      "teamwork",
+    ]);
+
+    // /teamwork with interview vs --no-interview
+    await commands.get("teamwork")!.execute({
+      sessionID: "s1",
+      prompt: { text: "Build auth" },
+      delivery: "steer",
+    });
+    await commands.get("teamwork")!.execute({
+      sessionID: "s1",
+      prompt: { text: "--no-interview Build auth" },
+      delivery: "steer",
+    });
+    expect(prompted[0].text).toContain("scoping interview");
+    expect(prompted[0].text).toContain("`question` tool");
+    expect(prompted[1].text).not.toContain("scoping interview");
+
+    // /swarm --worktree emits useWorktree: true
+    await commands.get("swarm")!.execute({
+      sessionID: "s1",
+      prompt: { text: "--worktree Audit src" },
+      delivery: "steer",
+    });
+    expect(prompted[2].text).toContain('"useWorktree": true');
+
+    // swarm_board_post + swarm_board_read round-trip
+    const postRes = await tools.get("swarm_board_post")!.execute(
+      { boardId: "b-test", author: "worker-1", to: "all", message: "Hello peers" },
+      {},
+    );
+    expect(postRes.content).toContain("Posted #1 to board b-test.");
+
+    const readAll = await tools.get("swarm_board_read")!.execute(
+      { boardId: "b-test" },
+      {},
+    );
+    expect(readAll.content).toBe("#1 [@worker-1 -> @all]: Hello peers");
+
+    const readDelta = await tools.get("swarm_board_read")!.execute(
+      { boardId: "b-test", afterSeq: 1 },
+      {},
+    );
+    expect(readDelta.content).toBe("(no new posts on board)");
+  });
+});

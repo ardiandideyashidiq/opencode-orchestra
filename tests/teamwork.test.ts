@@ -1,0 +1,261 @@
+import { describe, expect, test } from "bun:test";
+import {
+  parseTeamworkArgs,
+  parseTeamworkClassifierDecision,
+} from "../src/parser.js";
+import type { BoostSessionClient } from "../src/pipeline.js";
+import { runTeamworkPipeline } from "../src/teamwork.js";
+
+describe("parseTeamworkArgs", () => {
+  test("parses mode, qa-rounds, workers, model, and task", () => {
+    const parsed = parseTeamworkArgs(
+      "--colosseum --workers=3 --qa-rounds=2 --model=openai/gpt-5 Compare Redis vs SQLite",
+    );
+    expect(parsed.mode).toBe("colosseum");
+    expect(parsed.workers).toBe(3);
+    expect(parsed.qaRounds).toBe(2);
+    expect(parsed.modelOverride).toEqual({
+      providerID: "openai",
+      id: "gpt-5",
+    });
+    expect(parsed.task).toBe("Compare Redis vs SQLite");
+  });
+
+  test("defaults to auto mode when no flags are provided", () => {
+    const parsed = parseTeamworkArgs("Refactor auth middleware");
+    expect(parsed.mode).toBe("auto");
+    expect(parsed.qaRounds).toBeUndefined();
+    expect(parsed.workers).toBeUndefined();
+    expect(parsed.task).toBe("Refactor auth middleware");
+  });
+});
+
+describe("parseTeamworkClassifierDecision", () => {
+  test("parses explicit labels and falls back to heuristics", () => {
+    expect(parseTeamworkClassifierDecision("review", "fix bug")).toBe("review");
+    expect(parseTeamworkClassifierDecision("colosseum", "fix bug")).toBe("colosseum");
+    expect(parseTeamworkClassifierDecision("swe", "review docs")).toBe("swe");
+    expect(
+      parseTeamworkClassifierDecision("unknown", "Compare GraphQL vs REST tradeoffs"),
+    ).toBe("colosseum");
+    expect(
+      parseTeamworkClassifierDecision("unknown", "Audit security of token parser"),
+    ).toBe("review");
+    expect(
+      parseTeamworkClassifierDecision("unknown", "Implement retry backoff"),
+    ).toBe("swe");
+  });
+});
+
+describe("runTeamworkPipeline", () => {
+  test("swe mode runs Implementer -> parallel Reviewer & Critic -> QA fix -> final Gate", async () => {
+    const titles: string[] = [];
+    const models: unknown[] = [];
+    let counter = 0;
+
+    const fakeClient: BoostSessionClient = {
+      async create(input) {
+        counter++;
+        titles.push(input.title ?? "");
+        models.push(input.model);
+        return { id: `tw-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        switch (input.sessionID) {
+          case "tw-1":
+            return [{ type: "assistant", content: [{ type: "text", text: "Implemented feature" }] }];
+          case "tw-2":
+            return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nLooks solid." }] }];
+          case "tw-3":
+            return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: FAIL\nEmpty input crashes." }] }];
+          case "tw-4":
+            return [{ type: "assistant", content: [{ type: "text", text: "QA fixed empty input + added test" }] }];
+          default:
+            return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nVerified." }] }];
+        }
+      },
+      async generate() {
+        return { text: "swe" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-tw-1",
+      task: "Implement rate limiter",
+      maxQaRounds: 1,
+    });
+
+    expect(res.mode).toBe("swe");
+    expect(res.qaRoundsExecuted).toBe(1);
+    expect(res.gateVerdict).toBe("PASS");
+    expect(res.report).toBe("QA fixed empty input + added test");
+    expect(res.childSessionIDs).toHaveLength(6);
+    expect(models.every((m) => m === undefined)).toBe(true);
+    expect(titles).toContain("Teamwork Implementer");
+    expect(titles).toContain("Teamwork QA #1");
+  });
+
+  test("review mode runs parallel Reviewer + Critic then Track Synthesizer", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `rev-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "rev-1") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Reviewer findings" }] }];
+        }
+        if (input.sessionID === "rev-2") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Critic findings" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "Executive Summary" }] }];
+      },
+      async generate() {
+        return { text: "review" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-tw-2",
+      task: "Review RFC architecture doc",
+      mode: "review",
+    });
+
+    expect(res.mode).toBe("review");
+    expect(res.gateVerdict).toBe("N/A");
+    expect(res.report).toBe("Executive Summary");
+    expect(res.childSessionIDs).toEqual(["rev-1", "rev-2", "rev-3"]);
+  });
+
+  test("colosseum mode runs competing contenders then Judge", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `col-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "col-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Judge Verdict: Contender #2 wins" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: `Proposal from ${input.sessionID}` }] }];
+      },
+      async generate() {
+        return { text: "colosseum" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-tw-3",
+      task: "Compare event sourcing vs CRUD",
+      mode: "colosseum",
+      workers: 3,
+    });
+
+    expect(res.mode).toBe("colosseum");
+    expect(res.report).toBe("Judge Verdict: Contender #2 wins");
+    expect(res.childSessionIDs).toHaveLength(4);
+  });
+
+  test("aborts immediately before calling generate when signal is already aborted", async () => {
+    let called = false;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        called = true;
+        return { id: "tw-1" };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context() {
+        return [];
+      },
+      async generate() {
+        called = true;
+        return { text: "swe" };
+      },
+    };
+
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(
+      runTeamworkPipeline(fakeClient, {
+        sessionID: "parent-tw-abort",
+        task: "Implement feature",
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow("Teamwork pipeline aborted.");
+    expect(called).toBe(false);
+  });
+
+  test("parses --no-interview flag and injects scopingContext + persists milestones", async () => {
+    const parsed = parseTeamworkArgs("--swe --no-interview Build auth module");
+    expect(parsed.skipInterview).toBe(true);
+    expect(parsed.task).toBe("Build auth module");
+
+    const store = new Map<string, unknown>();
+    const fakeStorage = {
+      async get(key: string) {
+        return store.get(key);
+      },
+      async set(key: string, value: unknown) {
+        store.set(key, value);
+      },
+      async remove(key: string) {
+        store.delete(key);
+      },
+    };
+
+    const prompts: string[] = [];
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `tw-sc-${counter}` };
+      },
+      async prompt(input) {
+        prompts.push(input.text);
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "tw-sc-2" || input.sessionID === "tw-sc-3") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nVerified." }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "Implemented." }] }];
+      },
+      async generate() {
+        return { text: "swe" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-tw-sc",
+      task: "Build auth module",
+      mode: "swe",
+      scopingContext: "Use JWT with RS256 and 15m TTL",
+      storage: fakeStorage,
+    });
+
+    expect(res.gateVerdict).toBe("PASS");
+    expect(prompts[0]).toContain("<scoping_context>\nUse JWT with RS256 and 15m TTL\n</scoping_context>");
+    const saved = store.get(`teamwork:run:${res.runId}`) as { status: string; mode: string };
+    expect(saved.status).toBe("completed");
+    expect(saved.mode).toBe("swe");
+  });
+});

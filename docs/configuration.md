@@ -1,0 +1,89 @@
+# Konfigurasi & Penggunaan
+
+## 1. Instalasi di `opencode.jsonc`
+
+Tambahkan path direktori plugin ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "/home/rd/Projects/ai/plugin"
+  ]
+}
+```
+
+Atau dengan opsi konfigurasi lengkap:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    {
+      "package": "/home/rd/Projects/ai/plugin",
+      "options": {
+        "defaultMode": "auto",
+        "improvementRounds": 1,
+        "maxExtraVerificationRounds": 1,
+        "teamworkDefaultMode": "auto",
+        "teamworkQaRounds": 1,
+        "teamworkWorkers": 2,
+        "swarmDefaultMode": "auto",
+        "swarmWorkers": 3,
+        "model": "anthropic/claude-sonnet-4"
+      }
+    }
+  ]
+}
+```
+
+### Tabel Opsi Plugin
+
+| Opsi | Tipe / Rentang | Default | Keterangan |
+| --- | --- | --- | --- |
+| `defaultMode` | `"auto" \| "coder" \| "investigate"` | `"auto"` | Mode default `/boost`. |
+| `improvementRounds` | `number` (`0..5`) | `1` | Jumlah ronde *Improvement Worker* setelah `Worker L0` pada `/boost`. |
+| `maxExtraVerificationRounds` | `number` (`0..3`) | `1` | Maksimum ronde perbaikan tambahan jika *spot-check* `/boost` gagal. |
+| `teamworkDefaultMode` | `"auto" \| "swe" \| "review" \| "colosseum"` | `"auto"` | Mode default `/teamwork`. |
+| `teamworkQaRounds` | `number` (`0..3`) | `1` | Jumlah ronde QA/audit pada `/teamwork`. |
+| `teamworkWorkers` | `number` (`2..5`) | `2` | Jumlah *worker* paralel untuk `/teamwork`. |
+| `swarmDefaultMode` | `"auto" \| "fanout" \| "pipeline"` | `"auto"` | Mode default `/swarm`. |
+| `swarmWorkers` | `number` (`2..6`) | `3` | Jumlah *worker* / *slice* untuk `/swarm`. |
+| `model` | `string` (`provider/model`) | *(inherit)* | Override model untuk semua *worker*; kosongkan agar mewarisi model aktif sesi. |
+
+---
+
+## 2. Penggunaan Slash Commands
+
+### `/boost`
+```text
+/boost Perbaiki race condition di session cache dan tambahkan test
+/boost --investigate Telusuri penyebab timeout saat payload > 2MB
+/boost --coder --rounds=2 --model=openai/gpt-5 Refactor middleware auth ke async
+```
+
+### `/teamwork`
+```text
+/teamwork Bangun modul rate-limiter lengkap dengan test dan benchmark
+/teamwork --swe --qa-rounds=2 --workers=3 --no-interview Migrasi layer database ke connection pool baru
+/teamwork --review Audit keamanan seluruh endpoint autentikasi
+/teamwork --colosseum --workers=3 Bandingkan 3 desain algoritma caching terbaik
+```
+
+### `/swarm`
+```text
+/swarm Tambahkan unit test untuk semua modul di src/
+/swarm --fanout --workers=4 --worktree Audit performa, keamanan, error handling, dan typing
+/swarm --pipeline --workers=3 Rancang skema, implementasi API, lalu tulis test integrasi
+```
+
+---
+
+## 3. Penggunaan sebagai Tools
+
+Agen OpenCode juga dapat memanggil langsung tool berikut:
+- `boost({ task, mode?, rounds?, model? })`
+- `teamwork({ task, mode?, qaRounds?, workers?, scopingContext?, model? })`
+- `swarm({ task, mode?, workers?, useWorktree?, model? })`
+- `swarm_board_post({ boardId, author, to?, message })`
+- `swarm_board_read({ boardId, afterSeq? })`
