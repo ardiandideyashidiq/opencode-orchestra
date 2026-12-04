@@ -1,0 +1,172 @@
+import { checkPeerWait, getBoardHead, type PluginStorage } from "./board.js";
+
+export const READ_ONLY_STRIPPED_TOOLS = [
+  "write",
+  "edit",
+  "patch",
+  "multiedit",
+  "apply_patch",
+  "notebook_edit",
+] as const;
+
+export interface SwarmWorkerMeta {
+  boardId: string;
+  workerId: string;
+  lastSeenSeq: number;
+  parkGuardCount: number;
+}
+
+const MAX_PARK_GUARD_WAKES = 2;
+
+const readOnlySessions = new Set<string>();
+const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
+
+export function registerReadOnlySession(sessionID: string): void {
+  readOnlySessions.add(sessionID);
+}
+
+export function unregisterReadOnlySession(sessionID: string): void {
+  readOnlySessions.delete(sessionID);
+}
+
+export function isReadOnlySession(sessionID: string): boolean {
+  return readOnlySessions.has(sessionID);
+}
+
+export function registerSwarmWorkerSession(
+  sessionID: string,
+  boardId: string,
+  workerId: string,
+): void {
+  swarmWorkerSessions.set(sessionID, {
+    boardId,
+    workerId,
+    lastSeenSeq: 0,
+    parkGuardCount: 0,
+  });
+}
+
+export function unregisterSwarmWorkerSession(sessionID: string): void {
+  swarmWorkerSessions.delete(sessionID);
+}
+
+export function getSwarmWorkerSession(
+  sessionID: string,
+): SwarmWorkerMeta | undefined {
+  return swarmWorkerSessions.get(sessionID);
+}
+
+export function markSwarmWorkerRead(
+  boardId: string,
+  workerId: string,
+  seq: number,
+): void {
+  for (const meta of swarmWorkerSessions.values()) {
+    if (meta.boardId === boardId && meta.workerId === workerId) {
+      if (seq > meta.lastSeenSeq) {
+        meta.lastSeenSeq = seq;
+      }
+    }
+  }
+}
+
+export interface ContextHookEventLike {
+  readonly sessionID: string;
+  system: Array<{ type: string; text?: string }>;
+  tools: Record<string, unknown>;
+}
+
+/**
+ * Runtime enforcement hook for `ctx.session.hook("context", ...)`:
+ * 1. Strips mutating file-edit tools from read-only worker sessions.
+ * 2. Injects live Swarm board-head status into active Swarm worker sessions.
+ */
+export async function applyContextHook(
+  event: ContextHookEventLike,
+  storage?: PluginStorage,
+): Promise<void> {
+  if (readOnlySessions.has(event.sessionID)) {
+    for (const toolName of READ_ONLY_STRIPPED_TOOLS) {
+      if (toolName in event.tools) {
+        delete event.tools[toolName];
+      }
+    }
+  }
+
+  const swarmMeta = swarmWorkerSessions.get(event.sessionID);
+  if (swarmMeta && storage) {
+    try {
+      const head = await getBoardHead(storage, swarmMeta.boardId);
+      if (head.latestSeq > swarmMeta.lastSeenSeq) {
+        event.system.push({
+          type: "text",
+          text: `[Swarm Board Update] boardId="${swarmMeta.boardId}" now has latestSeq=${head.latestSeq} (totalPosts=${head.totalPosts}, authors=${head.authors.join(", ")}). Call swarm_board_read(boardId="${swarmMeta.boardId}", afterSeq=${swarmMeta.lastSeenSeq}) if you need peer updates.`,
+        });
+      }
+    } catch {
+      // Non-fatal board head check
+    }
+  }
+}
+
+export interface IdleHookEventLike {
+  readonly sessionID: string;
+}
+
+export interface SyntheticDispatcher {
+  synthetic(input: {
+    sessionID: string;
+    text: string;
+    resume?: boolean;
+  }): Promise<unknown>;
+}
+
+/**
+ * Runtime park-guard for `ctx.session.hook("experimental.idle", ...)`:
+ * Prevents a Swarm worker from going idle prematurely when unread peer
+ * messages addressed to it (or "all") exist on the shared board.
+ */
+export async function applyIdleParkGuardHook(
+  event: IdleHookEventLike,
+  storage: PluginStorage | undefined,
+  dispatcher: SyntheticDispatcher | undefined,
+): Promise<boolean> {
+  const swarmMeta = swarmWorkerSessions.get(event.sessionID);
+  if (!swarmMeta || !storage || !dispatcher) {
+    return false;
+  }
+  if (swarmMeta.parkGuardCount >= MAX_PARK_GUARD_WAKES) {
+    return false;
+  }
+
+  try {
+    const status = await checkPeerWait(
+      storage,
+      swarmMeta.boardId,
+      swarmMeta.workerId,
+      swarmMeta.lastSeenSeq,
+    );
+    if (!status.hasUnreadPeerActivity) {
+      return false;
+    }
+
+    swarmMeta.lastSeenSeq = status.latestSeq;
+    swarmMeta.parkGuardCount += 1;
+
+    const formatted = status.unreadForWorker
+      .map(
+        (p) =>
+          `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+      )
+      .join("\n");
+
+    await dispatcher.synthetic({
+      sessionID: event.sessionID,
+      text: `[Swarm Park-Guard] Before finalizing, review these unread peer board messages for ${swarmMeta.workerId} (boardId="${swarmMeta.boardId}"):\n${formatted}\n\nIncorporate any relevant findings or handoffs into your final report.`,
+      resume: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}

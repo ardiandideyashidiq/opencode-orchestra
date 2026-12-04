@@ -21,6 +21,20 @@ import {
   buildInvestigatorWorkerL0Prompt,
   buildOrchestratorVerifyPrompt,
 } from "./prompts.js";
+import {
+  registerReadOnlySession,
+  registerSwarmWorkerSession,
+  unregisterReadOnlySession,
+  unregisterSwarmWorkerSession,
+} from "./session-registry.js";
+
+export interface WorkerRuntimeMeta {
+  readOnly?: boolean;
+  swarmWorker?: {
+    boardId: string;
+    workerId: string;
+  };
+}
 
 export interface BoostSessionClient {
   get?(input: { sessionID: string }): Promise<{ model?: ModelRef; projectID?: string }>;
@@ -93,6 +107,7 @@ export async function runIsolatedWorker(
   signal?: AbortSignal,
   location?: { directory: string },
   continueSessionID?: string,
+  runtimeMeta?: WorkerRuntimeMeta,
 ): Promise<{ sessionID: string; text: string }> {
   throwIfAborted(signal, title);
 
@@ -115,49 +130,69 @@ export async function runIsolatedWorker(
     targetSessionID = child.id;
   }
 
-  await sessionClient.prompt({
-    sessionID: targetSessionID,
-    text: promptText,
-  });
+  if (runtimeMeta?.readOnly) {
+    registerReadOnlySession(targetSessionID);
+  }
+  if (runtimeMeta?.swarmWorker) {
+    registerSwarmWorkerSession(
+      targetSessionID,
+      runtimeMeta.swarmWorker.boardId,
+      runtimeMeta.swarmWorker.workerId,
+    );
+  }
 
-  if (signal) {
-    if (signal.aborted) {
-      await Promise.resolve(sessionClient.interrupt?.({ sessionID: targetSessionID })).catch(() => {});
-      throw new Error(`${title} aborted.`);
-    }
-
-    let onAbort: (() => void) | undefined;
-    const abortPromise = new Promise<never>((_, reject) => {
-      onAbort = () => {
-        void Promise.resolve(sessionClient.interrupt?.({ sessionID: targetSessionID })).catch(() => {});
-        reject(new Error(`${title} aborted.`));
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await sessionClient.prompt({
+      sessionID: targetSessionID,
+      text: promptText,
     });
 
-    try {
-      await Promise.race([sessionClient.wait({ sessionID: targetSessionID }), abortPromise]);
-    } finally {
-      if (onAbort) {
-        signal.removeEventListener("abort", onAbort);
+    if (signal) {
+      if (signal.aborted) {
+        await Promise.resolve(sessionClient.interrupt?.({ sessionID: targetSessionID })).catch(() => {});
+        throw new Error(`${title} aborted.`);
       }
+
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<never>((_, reject) => {
+        onAbort = () => {
+          void Promise.resolve(sessionClient.interrupt?.({ sessionID: targetSessionID })).catch(() => {});
+          reject(new Error(`${title} aborted.`));
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+
+      try {
+        await Promise.race([sessionClient.wait({ sessionID: targetSessionID }), abortPromise]);
+      } finally {
+        if (onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+    } else {
+      await sessionClient.wait({ sessionID: targetSessionID });
     }
-  } else {
-    await sessionClient.wait({ sessionID: targetSessionID });
-  }
-  throwIfAborted(signal, title);
+    throwIfAborted(signal, title);
 
-  const messages = await sessionClient.context({ sessionID: targetSessionID });
-  const { text, error } = extractAssistantText(messages);
+    const messages = await sessionClient.context({ sessionID: targetSessionID });
+    const { text, error } = extractAssistantText(messages);
 
-  if (error) {
-    throw new Error(`Worker "${title}" failed: ${error}`);
-  }
-  if (!text) {
-    throw new Error(`Worker "${title}" completed without producing a text report.`);
-  }
+    if (error) {
+      throw new Error(`Worker "${title}" failed: ${error}`);
+    }
+    if (!text) {
+      throw new Error(`Worker "${title}" completed without producing a text report.`);
+    }
 
-  return { sessionID: targetSessionID, text };
+    return { sessionID: targetSessionID, text };
+  } finally {
+    if (runtimeMeta?.readOnly) {
+      unregisterReadOnlySession(targetSessionID);
+    }
+    if (runtimeMeta?.swarmWorker) {
+      unregisterSwarmWorkerSession(targetSessionID);
+    }
+  }
 }
 
 async function resolveMode(
@@ -229,6 +264,7 @@ export async function runBoostPipeline(
       ? buildCoderWorkerL0Prompt(task, effectiveContext)
       : buildInvestigatorWorkerL0Prompt(task, effectiveContext);
 
+  const isReadOnly = mode === "investigate";
   const l0Result = await runIsolatedWorker(
     sessionClient,
     sessionID,
@@ -238,6 +274,7 @@ export async function runBoostPipeline(
     signal,
     undefined,
     continueSessionID,
+    { readOnly: isReadOnly },
   );
   childSessionIDs.push(l0Result.sessionID);
 
@@ -268,6 +305,9 @@ export async function runBoostPipeline(
       impPrompt,
       modelOverride,
       signal,
+      undefined,
+      undefined,
+      { readOnly: isReadOnly },
     );
     childSessionIDs.push(impResult.sessionID);
     currentReport = impResult.text;
@@ -289,6 +329,9 @@ export async function runBoostPipeline(
       buildOrchestratorVerifyPrompt(task, mode, currentReport, effectiveContext),
       modelOverride,
       signal,
+      undefined,
+      undefined,
+      { readOnly: true },
     );
     childSessionIDs.push(verifyResult.sessionID);
 
@@ -335,6 +378,9 @@ export async function runBoostPipeline(
         impPrompt,
         modelOverride,
         signal,
+        undefined,
+        undefined,
+        { readOnly: isReadOnly },
       );
       childSessionIDs.push(fixResult.sessionID);
       currentReport = fixResult.text;

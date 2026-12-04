@@ -12,6 +12,14 @@ import {
 } from "../src/context.js";
 import { parseTeamworkArgs } from "../src/parser.js";
 import { runBoostPipeline, type BoostSessionClient } from "../src/pipeline.js";
+import {
+  applyContextHook,
+  applyIdleParkGuardHook,
+  registerReadOnlySession,
+  registerSwarmWorkerSession,
+  unregisterReadOnlySession,
+  unregisterSwarmWorkerSession,
+} from "../src/session-registry.js";
 import { runTeamworkPipeline } from "../src/teamwork.js";
 
 function createMemoryStorage(): PluginStorage {
@@ -215,5 +223,118 @@ describe("Swarm Board Parity: getBoardHead & checkPeerWait", () => {
 
     const waitW2After = await checkPeerWait(storage, "b1", "worker-2", 3);
     expect(waitW2After.hasUnreadPeerActivity).toBe(false);
+  });
+});
+
+describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-registry.ts)", () => {
+  test("applyContextHook strips mutating tools on read-only sessions and leaves others intact", async () => {
+    registerReadOnlySession("ro-sess");
+    try {
+      const roEvent = {
+        sessionID: "ro-sess",
+        system: [] as Array<{ type: string; text?: string }>,
+        tools: { read: {}, grep: {}, write: {}, edit: {}, patch: {} } as Record<string, unknown>,
+      };
+      await applyContextHook(roEvent);
+      expect(Object.keys(roEvent.tools).sort()).toEqual(["grep", "read"]);
+
+      const rwEvent = {
+        sessionID: "coder-sess",
+        system: [] as Array<{ type: string; text?: string }>,
+        tools: { read: {}, write: {}, edit: {} } as Record<string, unknown>,
+      };
+      await applyContextHook(rwEvent);
+      expect(Object.keys(rwEvent.tools).sort()).toEqual(["edit", "read", "write"]);
+    } finally {
+      unregisterReadOnlySession("ro-sess");
+    }
+  });
+
+  test("applyContextHook injects live board-head update and applyIdleParkGuardHook wakes worker on unread peer post", async () => {
+    const storage = createMemoryStorage();
+    await postToBoard(storage, "b-guard", {
+      author: "worker-1",
+      to: "worker-2",
+      message: "Found race condition in cache.ts",
+    });
+
+    registerSwarmWorkerSession("sw-sess-2", "b-guard", "worker-2");
+    try {
+      const ctxEvent = {
+        sessionID: "sw-sess-2",
+        system: [] as Array<{ type: string; text?: string }>,
+        tools: {},
+      };
+      await applyContextHook(ctxEvent, storage);
+      expect(ctxEvent.system).toHaveLength(1);
+      expect(ctxEvent.system[0]?.text).toContain('boardId="b-guard"');
+      expect(ctxEvent.system[0]?.text).toContain("latestSeq=1");
+
+      const syntheticCalls: Array<{ sessionID: string; text: string; resume?: boolean }> = [];
+      const woken1 = await applyIdleParkGuardHook(
+        { sessionID: "sw-sess-2" },
+        storage,
+        {
+          async synthetic(input) {
+            syntheticCalls.push(input);
+            return {};
+          },
+        },
+      );
+      expect(woken1).toBe(true);
+      expect(syntheticCalls).toHaveLength(1);
+      expect(syntheticCalls[0]?.text).toContain("Found race condition in cache.ts");
+      expect(syntheticCalls[0]?.resume).toBe(true);
+
+      // Second idle with no new posts should allow worker to park
+      const woken2 = await applyIdleParkGuardHook(
+        { sessionID: "sw-sess-2" },
+        storage,
+        {
+          async synthetic(input) {
+            syntheticCalls.push(input);
+            return {};
+          },
+        },
+      );
+      expect(woken2).toBe(false);
+      expect(syntheticCalls).toHaveLength(1);
+    } finally {
+      unregisterSwarmWorkerSession("sw-sess-2");
+    }
+  });
+
+  test("Teamwork keeps <original_task> strictly verbatim when additionalContext and scopingContext are provided", async () => {
+    let counter = 0;
+    const prompts: string[] = [];
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `verb-${counter}` };
+      },
+      async prompt(input) {
+        prompts.push(input.text);
+        return {};
+      },
+      async wait() {},
+      async context() {
+        return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nOk" }] }];
+      },
+      async generate() {
+        return { text: "review" };
+      },
+    };
+
+    await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-verb",
+      task: "Review auth middleware",
+      mode: "review",
+      additionalContext: "Earlier turn discussed JWT rotation",
+      scopingContext: "Focus on token expiry only",
+    });
+
+    expect(prompts[0]).toContain("<original_task>\nReview auth middleware\n</original_task>");
+    expect(prompts[0]).toContain("<additional_context>\nEarlier turn discussed JWT rotation\n</additional_context>");
+    expect(prompts[0]).toContain("<scoping_context>\nFocus on token expiry only\n</scoping_context>");
   });
 });

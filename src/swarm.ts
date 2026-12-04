@@ -417,6 +417,10 @@ export async function runSwarmPipeline(
           modelOverride,
           signal,
           createdWorktrees[idx],
+          undefined,
+          storage
+            ? { swarmWorker: { boardId, workerId: `worker-${idx + 1}` } }
+            : undefined,
         ),
       ),
     );
@@ -486,6 +490,9 @@ export async function runSwarmPipeline(
           ),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -499,6 +506,9 @@ export async function runSwarmPipeline(
           ),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
       ]);
       if (signal?.aborted) {
@@ -584,6 +594,9 @@ export async function runSwarmPipeline(
       ),
       modelOverride,
       signal,
+      undefined,
+      undefined,
+      { readOnly: true },
     );
     childSessionIDs.push(synthRes.sessionID);
 

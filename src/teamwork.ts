@@ -56,13 +56,22 @@ export function buildTeamworkClassifyPrompt(task: string): string {
   ].join("\n");
 }
 
-export function buildTeamworkImplementerPrompt(task: string): string {
+function renderContextBlocks(contextBlocks?: string): string {
+  const trimmed = contextBlocks?.trim();
+  if (!trimmed) return "";
+  return `\n\n${trimmed}`;
+}
+
+export function buildTeamworkImplementerPrompt(
+  task: string,
+  contextBlocks?: string,
+): string {
   return `You are a Teamwork agent with role: **implementer**.
 - **implementer**: Code modification — implement changes cleanly and verify correctness.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
 1. Read <original_task> verbatim and explore the relevant files before editing.
@@ -80,13 +89,14 @@ ${task}
 export function buildTeamworkReviewerPrompt(
   task: string,
   implementerReport: string,
+  contextBlocks?: string,
 ): string {
   return `You are a Teamwork agent with role: **reviewer** (Gate Reviewer).
 - **reviewer**: Objective review — assess work quality, verify claims against the actual workspace, and issue a verdict.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 <implementer_handoff>
 ${implementerReport}
@@ -105,13 +115,14 @@ ${implementerReport}
 export function buildTeamworkCriticPrompt(
   task: string,
   subjectReport: string,
+  contextBlocks?: string,
 ): string {
   return `You are a Teamwork agent with role: **critic**.
 - **critic**: Adversarial challenge — stress-test assumptions, find failure modes, edge cases, and propose counter-examples.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 <subject_report>
 ${subjectReport}
@@ -132,13 +143,14 @@ export function buildTeamworkQaPrompt(
   reviewerReport: string,
   criticReport: string,
   round: number,
+  contextBlocks?: string,
 ): string {
   return `You are a Teamwork agent with role: **qa** (QA Fix Round #${round}).
 - **qa**: Quality assurance — fix defects only, no unrelated feature work.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 <implementer_handoff>
 ${implementerReport}
@@ -162,6 +174,7 @@ ${criticReport}
 export function buildTeamworkReviewTrackPrompt(
   task: string,
   role: "reviewer" | "critic",
+  contextBlocks?: string,
 ): string {
   const roleDesc =
     role === "reviewer"
@@ -173,7 +186,7 @@ export function buildTeamworkReviewTrackPrompt(
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
 1. Do NOT modify repository source files.
@@ -185,13 +198,14 @@ export function buildTeamworkSynthesizerPrompt(
   task: string,
   reviewerReport: string,
   criticReport: string,
+  contextBlocks?: string,
 ): string {
   return `You are the Teamwork **Track Synthesizer** (Document / Codebase Review Variant).
 Aggregate the independent Reviewer and Critic reports into an authoritative Executive Summary + consolidated technical review.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 <reviewer_report>
 ${reviewerReport}
@@ -211,6 +225,7 @@ export function buildTeamworkColosseumWorkerPrompt(
   task: string,
   contenderIndex: number,
   totalContenders: number,
+  contextBlocks?: string,
 ): string {
   const angleHints = [
     "Favor simplicity, minimal diff, and idiomatic maintainability.",
@@ -226,7 +241,7 @@ Design and justify the strongest possible solution to the task below.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 ## Design Lens
 ${angle}
@@ -239,6 +254,7 @@ ${angle}
 export function buildTeamworkJudgePrompt(
   task: string,
   proposals: readonly { label: string; report: string }[],
+  contextBlocks?: string,
 ): string {
   const formatted = proposals
     .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
@@ -249,7 +265,7 @@ Evaluate the competing proposals below against <original_task> and select the wi
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 ${formatted}
 
@@ -262,6 +278,7 @@ ${formatted}
 export function buildTeamworkDiscoveryWorkerPrompt(
   task: string,
   role: "explorer" | "empirical_challenger",
+  contextBlocks?: string,
 ): string {
   const roleDesc =
     role === "explorer"
@@ -273,7 +290,7 @@ export function buildTeamworkDiscoveryWorkerPrompt(
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
 1. Do NOT modify repository source files.
@@ -285,13 +302,14 @@ export function buildTeamworkKnowledgeCuratorPrompt(
   task: string,
   explorerReport: string,
   challengerReport: string,
+  contextBlocks?: string,
 ): string {
   return `You are the Teamwork **Knowledge Curator** (Duo Discovery Track).
 Consolidate the Explorer and Empirical Challenger findings into a clear, evidence-backed knowledge brief.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 <explorer_report>
 ${explorerReport}
@@ -309,6 +327,7 @@ ${challengerReport}
 export function buildTeamworkAuditWorkerPrompt(
   task: string,
   role: "forensic_auditor" | "victory_auditor",
+  contextBlocks?: string,
 ): string {
   const roleDesc =
     role === "forensic_auditor"
@@ -320,7 +339,7 @@ export function buildTeamworkAuditWorkerPrompt(
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
 1. Do NOT modify repository source files.
@@ -381,17 +400,15 @@ export async function runTeamworkPipeline(
     parentContext,
   );
 
-  const contextBlocks: string[] = [];
+  const contextParts: string[] = [];
   if (effectiveContext) {
-    contextBlocks.push(`<additional_context>\n${effectiveContext}\n</additional_context>`);
+    contextParts.push(`<additional_context>\n${effectiveContext}\n</additional_context>`);
   }
   if (scopingContext?.trim()) {
-    contextBlocks.push(`<scoping_context>\n${scopingContext.trim()}\n</scoping_context>`);
+    contextParts.push(`<scoping_context>\n${scopingContext.trim()}\n</scoping_context>`);
   }
-  const task =
-    contextBlocks.length > 0
-      ? `${rawTask}\n\n${contextBlocks.join("\n\n")}`
-      : rawTask;
+  const contextBlocks = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
+  const task = rawTask;
   const runId = `tw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   const persist = async (
@@ -438,17 +455,23 @@ export async function runTeamworkPipeline(
           sessionClient,
           sessionID,
           "Teamwork Explorer",
-          buildTeamworkDiscoveryWorkerPrompt(task, "explorer"),
+          buildTeamworkDiscoveryWorkerPrompt(task, "explorer", contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
         runIsolatedWorker(
           sessionClient,
           sessionID,
           "Teamwork Empirical Challenger",
-          buildTeamworkDiscoveryWorkerPrompt(task, "empirical_challenger"),
+          buildTeamworkDiscoveryWorkerPrompt(task, "empirical_challenger", contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
       ]);
       childSessionIDs.push(explorerRes.sessionID, challengerRes.sessionID);
@@ -464,9 +487,13 @@ export async function runTeamworkPipeline(
           task,
           explorerRes.text,
           challengerRes.text,
+          contextBlocks,
         ),
         modelOverride,
         signal,
+        undefined,
+        undefined,
+        { readOnly: true },
       );
       childSessionIDs.push(curatorRes.sessionID);
 
@@ -496,17 +523,23 @@ export async function runTeamworkPipeline(
           sessionClient,
           sessionID,
           "Teamwork Forensic Auditor",
-          buildTeamworkAuditWorkerPrompt(task, "forensic_auditor"),
+          buildTeamworkAuditWorkerPrompt(task, "forensic_auditor", contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
         runIsolatedWorker(
           sessionClient,
           sessionID,
           "Teamwork Victory Auditor",
-          buildTeamworkAuditWorkerPrompt(task, "victory_auditor"),
+          buildTeamworkAuditWorkerPrompt(task, "victory_auditor", contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
       ]);
       childSessionIDs.push(forensicRes.sessionID, victoryRes.sessionID);
@@ -523,9 +556,17 @@ export async function runTeamworkPipeline(
         sessionClient,
         sessionID,
         "Teamwork Audit Synthesizer",
-        buildTeamworkSynthesizerPrompt(task, forensicRes.text, victoryRes.text),
+        buildTeamworkSynthesizerPrompt(
+          task,
+          forensicRes.text,
+          victoryRes.text,
+          contextBlocks,
+        ),
         modelOverride,
         signal,
+        undefined,
+        undefined,
+        { readOnly: true },
       );
       childSessionIDs.push(synthRes.sessionID);
 
@@ -560,17 +601,23 @@ export async function runTeamworkPipeline(
           sessionClient,
           sessionID,
           "Teamwork Reviewer",
-          buildTeamworkReviewTrackPrompt(task, "reviewer"),
+          buildTeamworkReviewTrackPrompt(task, "reviewer", contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
         runIsolatedWorker(
           sessionClient,
           sessionID,
           "Teamwork Critic",
-          buildTeamworkReviewTrackPrompt(task, "critic"),
+          buildTeamworkReviewTrackPrompt(task, "critic", contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
       ]);
       throwIfAborted(signal, "Teamwork pipeline");
@@ -615,9 +662,12 @@ export async function runTeamworkPipeline(
         sessionClient,
         sessionID,
         "Teamwork Track Synthesizer",
-        buildTeamworkSynthesizerPrompt(task, reviewerText, criticText),
+        buildTeamworkSynthesizerPrompt(task, reviewerText, criticText, contextBlocks),
         modelOverride,
         signal,
+        undefined,
+        undefined,
+        { readOnly: true },
       );
       childSessionIDs.push(synthRes.sessionID);
 
@@ -656,9 +706,17 @@ export async function runTeamworkPipeline(
             sessionClient,
             sessionID,
             `Teamwork Colosseum Contender #${idx + 1}`,
-            buildTeamworkColosseumWorkerPrompt(task, idx + 1, contenderCount),
+            buildTeamworkColosseumWorkerPrompt(
+              task,
+              idx + 1,
+              contenderCount,
+              contextBlocks,
+            ),
             modelOverride,
             signal,
+            undefined,
+            undefined,
+            { readOnly: true },
           ),
         ),
       );
@@ -692,9 +750,12 @@ export async function runTeamworkPipeline(
         sessionClient,
         sessionID,
         "Teamwork Colosseum Judge",
-        buildTeamworkJudgePrompt(task, proposals),
+        buildTeamworkJudgePrompt(task, proposals, contextBlocks),
         modelOverride,
         signal,
+        undefined,
+        undefined,
+        { readOnly: true },
       );
       childSessionIDs.push(judgeRes.sessionID);
 
@@ -720,7 +781,7 @@ export async function runTeamworkPipeline(
       sessionClient,
       sessionID,
       "Teamwork Implementer",
-      buildTeamworkImplementerPrompt(task),
+      buildTeamworkImplementerPrompt(task, contextBlocks),
       modelOverride,
       signal,
     );
@@ -741,17 +802,23 @@ export async function runTeamworkPipeline(
           sessionClient,
           sessionID,
           `Teamwork Gate Reviewer #${attempt + 1}`,
-          buildTeamworkReviewerPrompt(task, currentReport),
+          buildTeamworkReviewerPrompt(task, currentReport, contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
         runIsolatedWorker(
           sessionClient,
           sessionID,
           `Teamwork Critic #${attempt + 1}`,
-          buildTeamworkCriticPrompt(task, currentReport),
+          buildTeamworkCriticPrompt(task, currentReport, contextBlocks),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { readOnly: true },
         ),
       ]);
       childSessionIDs.push(reviewerRes.sessionID, criticRes.sessionID);
@@ -787,6 +854,7 @@ export async function runTeamworkPipeline(
             reviewerRes.text,
             criticRes.text,
             qaRoundsExecuted,
+            contextBlocks,
           ),
           modelOverride,
           signal,

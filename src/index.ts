@@ -21,6 +21,11 @@ import {
   runTeamworkPipeline,
   type TeamworkPipelineResult,
 } from "./teamwork.js";
+import {
+  applyContextHook,
+  applyIdleParkGuardHook,
+  markSwarmWorkerRead,
+} from "./session-registry.js";
 
 interface PluginConfig {
   defaultMode?: BoostMode;
@@ -697,6 +702,7 @@ export default Plugin.define({
             input.workerId,
             input.afterSeq ?? 0,
           );
+          markSwarmWorkerRead(input.boardId, input.workerId, status.latestSeq);
           if (!status.hasUnreadPeerActivity) {
             return {
               content: `No unread peer messages for ${input.workerId} (latestSeq=${status.latestSeq}). Safe to finalize.`,
@@ -714,6 +720,15 @@ export default Plugin.define({
         },
       });
     });
+
+    if (typeof ctx.session.hook === "function") {
+      await ctx.session.hook("context", async (event) => {
+        await applyContextHook(event, ctx.storage);
+      });
+      await ctx.session.hook("experimental.idle", async (event) => {
+        await applyIdleParkGuardHook(event, ctx.storage, ctx.session);
+      });
+    }
 
     await ctx.command.reload();
     await ctx.tool.reload();
