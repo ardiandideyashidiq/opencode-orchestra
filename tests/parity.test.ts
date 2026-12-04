@@ -252,7 +252,16 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
       const roEvent = {
         sessionID: "ro-sess",
         system: [] as Array<{ type: string; text?: string }>,
-        tools: { read: {}, grep: {}, write: {}, edit: {}, patch: {} } as Record<string, unknown>,
+        tools: {
+          read: {},
+          grep: {},
+          write: {},
+          edit: {},
+          patch: {},
+          bash: {},
+          shell: {},
+          run_command: {},
+        } as Record<string, unknown>,
       };
       await applyContextHook(roEvent);
       expect(Object.keys(roEvent.tools).sort()).toEqual(["grep", "read"]);

@@ -7,6 +7,12 @@ export const READ_ONLY_STRIPPED_TOOLS = [
   "multiedit",
   "apply_patch",
   "notebook_edit",
+  "bash",
+  "shell",
+  "sh",
+  "exec",
+  "terminal",
+  "run_command",
 ] as const;
 
 export interface SwarmWorkerMeta {
