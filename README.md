@@ -5,13 +5,15 @@ Plugin OpenCode (`/boost`, `/teamwork`, `/swarm` slash commands + `boost`, `team
 ## Perintah & Arsitektur
 
 1. **`/boost`** (`DeepCoder` / `DeepInvestigator`):
-   - **Layer 0 Worker** → **Adversarial Improvement Worker(s)** → **Independent Orchestrator Spot-Check** (+ targeted fix loop jika gate gagal).
-2. **`/teamwork`** (Role-based multi-agent tracks):
-   - `--swe` (**SWE Light**): `Implementer` → parallel `Gate Reviewer` + `Critic` → `QA` fix loop → final Gate.
+   - **Layer 0 Worker** → **Adversarial Improvement Worker(s)** (dengan *adaptive early-stop* saat laporan sudah bersih) → **Independent Orchestrator Spot-Check** (+ targeted fix loop jika gate gagal).
+2. **`/teamwork`** (Role-based multi-agent tracks, mendukung `--no-interview` / `[skip-interview]`):
+   - `--swe` (**SWE Light**): `Implementer` → parallel `Gate Reviewer` + `Critic` → `QA` fix loop dengan *cumulative open-issues ledger* → final Gate.
    - `--review` (**Review Track**): parallel `Reviewer` + `Critic` → `Track Synthesizer` (read-only).
-   - `--colosseum` (**Colosseum**): competing `Contenders` secara paralel → `Teamwork Judge`.
+   - `--colosseum` (**Colosseum**): competing `Contenders` secara paralel → independent `Proof Verifier` → `Teamwork Judge`.
+   - `--audit` (**Audit Track**): parallel security/correctness/edge-case auditors → `Audit Synthesizer` (read-only).
+   - `--discover` (**Discover Track**): parallel discovery investigators → `Discovery Synthesizer` (read-only).
 3. **`/swarm`** (Parallel fan-out & multi-stage pipeline):
-   - `--fanout` (**Swarm Orchestrator**): slice planner → parallel `Swarm Workers` (`Promise.allSettled`) → `Swarm Blackboard` → `Synthesizer`.
+   - `--fanout` (**Swarm Orchestrator**): slice planner → parallel `Swarm Workers` (`Promise.allSettled`) + multi-channel board (`@mention` routing & idle park-guard) → `Swarm Blackboard` → `Synthesizer`.
    - `--pipeline` (**Pipeline Conductor**): Stage 1 parallel workers → Stage 2 `Verification & Critique` → Stage 3 `Synthesizer` + `Swarm Blackboard`.
 
 ## Instalasi di OpenCode
@@ -53,7 +55,9 @@ Di OpenCode TUI / App:
 /boost --coder --rounds=2 Refactor middleware auth ke async
 
 /teamwork --swe --no-interview Implementasi rate limiter dengan unit test
-/teamwork --review Audit keamanan parser JWT
+/teamwork [skip-interview] --review Audit keamanan parser JWT
+/teamwork --audit Audit celah keamanan dan error handling di modul auth
+/teamwork --discover Eksplorasi akar masalah memory leak di worker pool
 /teamwork --colosseum --workers=3 Bandingkan Redis vs SQLite untuk session store
 
 /swarm --fanout --workers=3 --worktree Analisis bottleneck latency di seluruh service

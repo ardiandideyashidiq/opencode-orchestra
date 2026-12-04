@@ -44,7 +44,7 @@ Atau dengan opsi konfigurasi lengkap:
 | `defaultMode` | `"auto" \| "coder" \| "investigate"` | `"auto"` | Mode default `/boost`. |
 | `improvementRounds` | `number` (`0..5`) | `1` | Jumlah ronde *Improvement Worker* setelah `Worker L0` pada `/boost`. |
 | `maxExtraVerificationRounds` | `number` (`0..3`) | `1` | Maksimum ronde perbaikan tambahan jika *spot-check* `/boost` gagal. |
-| `teamworkDefaultMode` | `"auto" \| "swe" \| "review" \| "colosseum"` | `"auto"` | Mode default `/teamwork`. |
+| `teamworkDefaultMode` | `"auto" \| "swe" \| "review" \| "colosseum" \| "audit" \| "discover"` | `"auto"` | Mode default `/teamwork`. |
 | `teamworkQaRounds` | `number` (`0..3`) | `1` | Jumlah ronde QA/audit pada `/teamwork`. |
 | `teamworkWorkers` | `number` (`2..5`) | `2` | Jumlah *worker* paralel untuk `/teamwork`. |
 | `swarmDefaultMode` | `"auto" \| "fanout" \| "pipeline"` | `"auto"` | Mode default `/swarm`. |
@@ -66,7 +66,9 @@ Atau dengan opsi konfigurasi lengkap:
 ```text
 /teamwork Bangun modul rate-limiter lengkap dengan test dan benchmark
 /teamwork --swe --qa-rounds=2 --workers=3 --no-interview Migrasi layer database ke connection pool baru
-/teamwork --review Audit keamanan seluruh endpoint autentikasi
+/teamwork [skip-interview] --review Audit keamanan seluruh endpoint autentikasi
+/teamwork --audit Audit keamanan, error handling, dan edge case di payment service
+/teamwork --discover Telusuri akar masalah memory leak pada background worker
 /teamwork --colosseum --workers=3 Bandingkan 3 desain algoritma caching terbaik
 ```
 
@@ -85,5 +87,6 @@ Agen OpenCode juga dapat memanggil langsung tool berikut:
 - `boost({ task, mode?, rounds?, model? })`
 - `teamwork({ task, mode?, qaRounds?, workers?, scopingContext?, model? })`
 - `swarm({ task, mode?, workers?, useWorktree?, model? })`
-- `swarm_board_post({ boardId, author, to?, message })`
-- `swarm_board_read({ boardId, afterSeq? })`
+- `swarm_board_post({ boardId, author, to?, channel?, message })`
+- `swarm_board_read({ boardId, afterSeq?, channel?, workerId? })`
+- `swarm_wait_check({ boardId, workerId, afterSeq? })`
