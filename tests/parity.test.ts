@@ -100,6 +100,11 @@ describe("Conversation Context & Parity Helpers (src/context.ts)", () => {
     expect(hasReportUnresolvedGaps(withShallowVerification)).toBe(true);
     expect(hasReportUnresolvedGaps(clean)).toBe(false);
   });
+
+  test("hasReportUnresolvedGaps stops Remaining Questions & Gaps at next ### heading", () => {
+    const report = "### Remaining Questions & Gaps\nNone.\n\n### Verdict\nPASS";
+    expect(hasReportUnresolvedGaps(report)).toBe(false);
+  });
 });
 
 describe("Boost Parity: Context Awareness & Verbatim Task on Retry", () => {
