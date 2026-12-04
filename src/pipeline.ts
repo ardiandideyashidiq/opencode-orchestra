@@ -164,8 +164,11 @@ export async function runIsolatedWorker(
         signal.addEventListener("abort", onAbort, { once: true });
       });
 
+      const waitPromise = sessionClient.wait({ sessionID: targetSessionID });
+      waitPromise.catch(() => {});
+
       try {
-        await Promise.race([sessionClient.wait({ sessionID: targetSessionID }), abortPromise]);
+        await Promise.race([waitPromise, abortPromise]);
       } finally {
         if (onAbort) {
           signal.removeEventListener("abort", onAbort);

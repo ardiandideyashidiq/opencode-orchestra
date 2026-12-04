@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { postToBoard, readBoard, type PluginStorage } from "../src/board.js";
 import plugin from "../src/index.js";
-import type { BoostSessionClient } from "../src/pipeline.js";
+import { runIsolatedWorker, type BoostSessionClient } from "../src/pipeline.js";
 import { runSwarmPipeline } from "../src/swarm.js";
 import { runTeamworkPipeline } from "../src/teamwork.js";
 
@@ -406,5 +406,63 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
     expect(prompted[prevCount + 1].text).toContain("/teamwork");
     expect(prompted[prevCount + 2].text).toContain("without an inline task");
     expect(prompted[prevCount + 2].text).toContain("/swarm");
+  });
+
+  test("runIsolatedWorker suppresses unhandled rejection when wait() rejects after abort", async () => {
+    let rejectWait!: (err: Error) => void;
+    let resolveWaitStarted!: () => void;
+    const waitStarted = new Promise<void>((resolve) => {
+      resolveWaitStarted = resolve;
+    });
+    const controller = new AbortController();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const fakeClient: BoostSessionClient = {
+        async create() {
+          return { id: "abort-sess" };
+        },
+        async prompt() {
+          return {};
+        },
+        wait() {
+          resolveWaitStarted();
+          return new Promise<void>((_, reject) => {
+            rejectWait = reject;
+          });
+        },
+        async context() {
+          return [];
+        },
+        async interrupt() {
+          // Simulate session wait rejecting asynchronously after interrupt
+          queueMicrotask(() => rejectWait(new Error("session interrupted")));
+        },
+      };
+
+      const runPromise = runIsolatedWorker(
+        fakeClient,
+        "parent-abort",
+        "Abort Test Worker",
+        "Do work",
+        undefined,
+        controller.signal,
+      );
+
+      await waitStarted;
+      controller.abort();
+
+      await expect(runPromise).rejects.toThrow("Abort Test Worker aborted.");
+      // Flush microtasks so any unhandled rejection would surface
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
