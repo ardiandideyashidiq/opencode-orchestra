@@ -219,7 +219,7 @@ export default Plugin.define({
       editor.add({
         name: "teamwork",
         description:
-          "Run role-based Teamwork multi-agent orchestration (SWE Light: Implementer + Reviewer/Critic + QA; Review Track; or Colosseum + Judge).",
+          "Run role-based Teamwork multi-agent orchestration (SWE Light, Review Track, Audit Track, Duo Discovery, or Colosseum + Verifier + Judge).",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseTeamworkArgs(prompt.text ?? "");
           const baseArgs = {
@@ -413,7 +413,7 @@ export default Plugin.define({
       editor.add({
         name: "teamwork",
         description:
-          "Run role-based Teamwork orchestration: SWE Light (Implementer -> parallel Gate Reviewer & Critic -> QA fix loop), Review Track (parallel Reviewer & Critic -> Track Synthesizer), or Colosseum (competing contenders -> Judge).",
+          "Run role-based Teamwork orchestration: SWE Light (Implementer -> parallel Gate Reviewer & Critic -> QA fix loop), Review Track (parallel Reviewer & Critic -> Track Synthesizer), Audit Track (Forensic + Victory Auditors -> Synthesizer), Duo Discovery (Explorer + Empirical Challenger -> Knowledge Curator), or Colosseum (competing contenders -> independent Verifier -> Judge).",
         input: {
           type: "object",
           properties: {

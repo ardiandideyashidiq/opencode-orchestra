@@ -149,6 +149,9 @@ describe("runTeamworkPipeline", () => {
       async wait() {},
       async context(input) {
         if (input.sessionID === "col-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Verifier: Contender #2 claims verified" }] }];
+        }
+        if (input.sessionID === "col-5") {
           return [{ type: "assistant", content: [{ type: "text", text: "Judge Verdict: Contender #2 wins" }] }];
         }
         return [{ type: "assistant", content: [{ type: "text", text: `Proposal from ${input.sessionID}` }] }];
@@ -167,7 +170,7 @@ describe("runTeamworkPipeline", () => {
 
     expect(res.mode).toBe("colosseum");
     expect(res.report).toBe("Judge Verdict: Contender #2 wins");
-    expect(res.childSessionIDs).toHaveLength(4);
+    expect(res.childSessionIDs).toHaveLength(5);
   });
 
   test("aborts immediately before calling generate when signal is already aborted", async () => {
@@ -276,6 +279,9 @@ describe("runTeamworkPipeline", () => {
       },
       async context(input) {
         if (input.sessionID === "col-p-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Verifier checked surviving contenders" }] }];
+        }
+        if (input.sessionID === "col-p-5") {
           return [{ type: "assistant", content: [{ type: "text", text: "Judge picked Contender #1" }] }];
         }
         return [{ type: "assistant", content: [{ type: "text", text: `Proposal ${input.sessionID}` }] }];
@@ -295,7 +301,18 @@ describe("runTeamworkPipeline", () => {
     expect(res.report).toBe("Judge picked Contender #1");
     expect(res.gateSummary).toContain("2/3");
     expect(res.gateSummary).toContain("1 failed");
-    expect(res.childSessionIDs).toEqual(["col-p-1", "col-p-3", "col-p-4"]);
+    expect(res.childSessionIDs).toEqual(["col-p-1", "col-p-3", "col-p-4", "col-p-5"]);
+  });
+
+  test("parseTeamworkArgs supports [skip-interview] prefix on prompt", () => {
+    const parsed1 = parseTeamworkArgs("[skip-interview] Build rate limiter");
+    expect(parsed1.skipInterview).toBe(true);
+    expect(parsed1.task).toBe("Build rate limiter");
+
+    const parsed2 = parseTeamworkArgs("--swe [skip-interview] Fix race condition");
+    expect(parsed2.mode).toBe("swe");
+    expect(parsed2.skipInterview).toBe(true);
+    expect(parsed2.task).toBe("Fix race condition");
   });
 
   test("review degrades gracefully on single worker failure and persists failed status when both fail", async () => {

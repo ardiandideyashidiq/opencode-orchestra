@@ -256,7 +256,11 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
   let skipInterview = false;
   let modelOverride: ModelRef | undefined;
 
-  const task = consumeLeadingFlags(raw, (tok, peekNext, consumeNext) => {
+  const rawTask = consumeLeadingFlags(raw, (tok, peekNext, consumeNext) => {
+    if (tok.toLowerCase() === "[skip-interview]") {
+      skipInterview = true;
+      return true;
+    }
     if (tok === "--swe" || tok === "-s") {
       mode = "swe";
       return true;
@@ -327,6 +331,13 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
     }
     return false;
   });
+
+  let task = rawTask;
+  const skipPrefixMatch = task.match(/^\[skip-interview\]\s*/i);
+  if (skipPrefixMatch) {
+    skipInterview = true;
+    task = task.slice(skipPrefixMatch[0].length);
+  }
 
   return {
     mode,

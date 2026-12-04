@@ -144,13 +144,19 @@ export function buildTeamworkQaPrompt(
   criticReport: string,
   round: number,
   contextBlocks?: string,
+  openIssuesLedger?: readonly string[],
 ): string {
+  const ledgerBlock =
+    openIssuesLedger && openIssuesLedger.length > 0
+      ? `\n\n<cumulative_open_issues_ledger>\n${openIssuesLedger.join("\n")}\n</cumulative_open_issues_ledger>`
+      : "";
+
   return `You are a Teamwork agent with role: **qa** (QA Fix Round #${round}).
 - **qa**: Quality assurance — fix defects only, no unrelated feature work.
 
 <original_task>
 ${task}
-</original_task>${renderContextBlocks(contextBlocks)}
+</original_task>${renderContextBlocks(contextBlocks)}${ledgerBlock}
 
 <implementer_handoff>
 ${implementerReport}
@@ -165,7 +171,7 @@ ${criticReport}
 </critic_findings>
 
 ## Rules
-1. Fix every valid defect identified by the Reviewer and Critic with minimal, clean diffs.
+1. Fix every valid defect identified by the Reviewer, Critic, and cumulative open-issues ledger with minimal, clean diffs.
 2. Add or strengthen tests covering each defect you fixed.
 3. Run the full relevant test suite and report exact commands and results.
 4. Provide a concise QA Handoff summarizing defects fixed and Verification Record.`;
@@ -251,7 +257,7 @@ ${angle}
 2. Provide a concrete, implementable proposal with exact files/APIs, trade-offs, risks, and a verification plan.`;
 }
 
-export function buildTeamworkJudgePrompt(
+export function buildTeamworkColosseumVerifierPrompt(
   task: string,
   proposals: readonly { label: string; report: string }[],
   contextBlocks?: string,
@@ -260,8 +266,8 @@ export function buildTeamworkJudgePrompt(
     .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
     .join("\n\n");
 
-  return `You are the **Teamwork Colosseum Judge**.
-Evaluate the competing proposals below against <original_task> and select the winning approach (or synthesize a superior hybrid).
+  return `You are the **Teamwork Colosseum Verifier** (independent empirical fact-checker).
+Verify the factual claims, referenced files/APIs, constraints, and feasibility of each contender's proposal before the Judge scores them.
 
 <original_task>
 ${task}
@@ -269,8 +275,36 @@ ${task}
 
 ${formatted}
 
+## Rules
+1. Do NOT modify repository source files.
+2. For each contender, check whether cited files, symbols, and assumptions actually exist and hold true in the workspace.
+3. Flag any hallucinated APIs, hidden coupling, or unverified claims so the Judge can weight them accurately.`;
+}
+
+export function buildTeamworkJudgePrompt(
+  task: string,
+  proposals: readonly { label: string; report: string }[],
+  contextBlocks?: string,
+  verifierReport?: string,
+): string {
+  const formatted = proposals
+    .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
+    .join("\n\n");
+  const verifierBlock = verifierReport?.trim()
+    ? `\n\n<independent_verifier_report>\n${verifierReport.trim()}\n</independent_verifier_report>`
+    : "";
+
+  return `You are the **Teamwork Colosseum Judge**.
+Evaluate the competing proposals below against <original_task> and select the winning approach (or synthesize a superior hybrid).
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+${formatted}${verifierBlock}
+
 ## Instructions
-1. Score each contender on: Correctness, Simplicity, Edge-Case Safety, and Fit with the existing codebase.
+1. Score each contender on: Correctness, Simplicity, Edge-Case Safety, and Fit with the existing codebase (incorporating the independent Verifier's findings).
 2. Declare a clear winner (or hybrid) and explain why the rejected trade-offs lost.
 3. Provide a concrete, actionable implementation blueprint for the winning approach.`;
 }
@@ -745,12 +779,26 @@ export async function runTeamworkPipeline(
         );
       }
 
+      await onProgress?.("Teamwork Colosseum: Independent Verifier checking contender claims...");
+      const verifierRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Colosseum Verifier",
+        buildTeamworkColosseumVerifierPrompt(task, proposals, contextBlocks),
+        modelOverride,
+        signal,
+        undefined,
+        undefined,
+        { readOnly: true },
+      );
+      childSessionIDs.push(verifierRes.sessionID);
+
       await onProgress?.("Teamwork Colosseum: Judge evaluating proposals...");
       const judgeRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
         "Teamwork Colosseum Judge",
-        buildTeamworkJudgePrompt(task, proposals, contextBlocks),
+        buildTeamworkJudgePrompt(task, proposals, contextBlocks, verifierRes.text),
         modelOverride,
         signal,
         undefined,
@@ -761,6 +809,7 @@ export async function runTeamworkPipeline(
 
       await persist(mode, "completed", [
         { name: "contenders", status: "done" },
+        { name: "verifier", status: "done" },
         { name: "judge", status: "done" },
       ]);
 
@@ -771,7 +820,7 @@ export async function runTeamworkPipeline(
         childSessionIDs,
         report: judgeRes.text,
         gateVerdict: "N/A",
-        gateSummary: `Colosseum evaluated ${proposals.length}/${contenderCount} independent proposals via Teamwork Judge.${failedContenders.length > 0 ? ` (${failedContenders.length} failed)` : ""}`,
+        gateSummary: `Colosseum evaluated ${proposals.length}/${contenderCount} independent proposals via independent Verifier + Teamwork Judge.${failedContenders.length > 0 ? ` (${failedContenders.length} failed)` : ""}`,
       };
     }
 
@@ -791,6 +840,7 @@ export async function runTeamworkPipeline(
     let qaRoundsExecuted = 0;
     let gateVerdict: "PASS" | "FAIL" = "FAIL";
     let gateSummary = "";
+    const openIssuesLedger: string[] = [];
 
     for (let attempt = 0; attempt <= clampedMaxQaRounds; attempt++) {
       await onProgress?.(
@@ -838,6 +888,10 @@ export async function runTeamworkPipeline(
         break;
       }
 
+      openIssuesLedger.push(
+        `- Gate Check #${attempt + 1}: Reviewer=${revDecision.passed ? "PASS" : "FAIL"} (${revDecision.reason}); Critic=${critDecision.passed ? "PASS" : "FAIL"} (${critDecision.reason})`,
+      );
+
       gateVerdict = "FAIL";
       if (attempt < clampedMaxQaRounds) {
         qaRoundsExecuted++;
@@ -855,6 +909,7 @@ export async function runTeamworkPipeline(
             criticRes.text,
             qaRoundsExecuted,
             contextBlocks,
+            openIssuesLedger,
           ),
           modelOverride,
           signal,
