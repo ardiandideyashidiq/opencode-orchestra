@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  heuristicClassifyTeamwork,
   parseTeamworkArgs,
   parseTeamworkClassifierDecision,
 } from "../src/parser.js";
@@ -28,6 +29,16 @@ describe("parseTeamworkArgs", () => {
     expect(parsed.workers).toBeUndefined();
     expect(parsed.task).toBe("Refactor auth middleware");
   });
+
+  test("heuristicClassifyTeamwork classifies audit, discover, review, colosseum, and swe", () => {
+    expect(heuristicClassifyTeamwork("Security audit of OAuth token storage")).toBe("audit");
+    expect(heuristicClassifyTeamwork("Forensic compliance check on billing logs")).toBe("audit");
+    expect(heuristicClassifyTeamwork("Explore how the session scheduler works")).toBe("discover");
+    expect(heuristicClassifyTeamwork("Investigate root cause of memory spike")).toBe("discover");
+    expect(heuristicClassifyTeamwork("PR review of the new caching layer")).toBe("review");
+    expect(heuristicClassifyTeamwork("Compare Redis vs SQLite for session state")).toBe("colosseum");
+    expect(heuristicClassifyTeamwork("Investigate and fix the broken login flow")).toBe("swe");
+  });
 });
 
 describe("parseTeamworkClassifierDecision", () => {
@@ -40,6 +51,9 @@ describe("parseTeamworkClassifierDecision", () => {
     ).toBe("colosseum");
     expect(
       parseTeamworkClassifierDecision("unknown", "Audit security of token parser"),
+    ).toBe("audit");
+    expect(
+      parseTeamworkClassifierDecision("unknown", "Review PR for token parser"),
     ).toBe("review");
     expect(
       parseTeamworkClassifierDecision("unknown", "Implement retry backoff"),

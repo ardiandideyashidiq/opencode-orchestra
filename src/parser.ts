@@ -352,11 +352,19 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
 const COLOSSEUM_KEYWORDS =
   /\b(compare|versus|vs\.?|trade-?off|competing|alternatives|architecture options|benchmark approaches|colosseum|bandingkan)\b/i;
 
+const AUDIT_KEYWORDS =
+  /\b(audit|forensic|compliance|security audit|vulnerability|hardening|post-?mortem|verify claims|deep audit)\b/i;
+
+const DISCOVER_KEYWORDS =
+  /\b(discover|explore|investigate|trace|understand|root cause|how does|map out|deep dive|research)\b/i;
+
 const REVIEW_KEYWORDS =
-  /\b(review|audit|critique|evaluate|assess|inspect|document review|pr review|code review|tinjau|evaluasi)\b/i;
+  /\b(review|critique|evaluate|assess|inspect|document review|pr review|code review|tinjau|evaluasi)\b/i;
 
 export function heuristicClassifyTeamwork(task: string): ResolvedTeamworkMode {
   if (COLOSSEUM_KEYWORDS.test(task)) return "colosseum";
+  if (AUDIT_KEYWORDS.test(task) && !CODER_KEYWORDS.test(task)) return "audit";
+  if (DISCOVER_KEYWORDS.test(task) && !CODER_KEYWORDS.test(task)) return "discover";
   if (REVIEW_KEYWORDS.test(task) && !CODER_KEYWORDS.test(task)) return "review";
   return "swe";
 }
