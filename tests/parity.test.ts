@@ -570,4 +570,72 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
       ),
     ).toBe(false);
   });
+
+  test("hasReportUnresolvedGaps detects non-empty Remaining Questions & Gaps and preserves multi-round --investigate", async () => {
+    expect(
+      hasReportUnresolvedGaps(
+        "## Findings\nAll good\n\n## Remaining Questions & Gaps\n- Need to trace token refresh edge case",
+      ),
+    ).toBe(true);
+    expect(
+      hasReportUnresolvedGaps(
+        "## Findings\nAll good\n\n## Remaining Questions & Gaps\nNone.",
+      ),
+    ).toBe(false);
+
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `inv-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "inv-1") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Initial investigation" }] }];
+        }
+        if (input.sessionID === "inv-2") {
+          return [
+            {
+              type: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: "## Findings\nFound race.\n## Remaining Questions & Gaps\n- Verify retry backoff under load",
+                },
+              ],
+            },
+          ];
+        }
+        if (input.sessionID === "inv-3") {
+          return [
+            {
+              type: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: "## Findings\nVerified retry backoff.\n## Remaining Questions & Gaps\nNone",
+                },
+              ],
+            },
+          ];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nComplete." }] }];
+      },
+    };
+
+    const res = await runBoostPipeline(fakeClient, {
+      sessionID: "parent-inv",
+      task: "Investigate retry storm",
+      mode: "investigate",
+      improvementRounds: 3,
+      maxExtraVerificationRounds: 0,
+    });
+
+    expect(res.roundsExecuted).toBe(2);
+    expect(res.verificationVerdict).toBe("PASS");
+  });
 });

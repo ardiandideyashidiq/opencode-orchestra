@@ -139,5 +139,21 @@ export function hasReportUnresolvedGaps(report: string): boolean {
     }
   }
 
+  // Remaining Questions & Gaps section (used by --investigate mode)
+  const remainingGapsMatch = report.match(
+    /##\s*(?:\d+\.\s*)?Remaining Questions(?:\s*(?:&|and)\s*Gaps)?([\s\S]*?)(?=\n##\s|$)/i,
+  );
+  if (remainingGapsMatch) {
+    const body = (remainingGapsMatch[1] ?? "").trim();
+    if (
+      body &&
+      !/^(?:-\s*)?(?:none|n\/a|no remaining (?:questions|gaps)(?:\s*(?:&|and)\s*gaps)?)(?:\s*\([^)]*\))?\.?$/i.test(
+        body,
+      )
+    ) {
+      return true;
+    }
+  }
+
   return false;
 }
