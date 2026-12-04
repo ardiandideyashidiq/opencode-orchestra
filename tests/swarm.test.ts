@@ -423,4 +423,41 @@ describe("runSwarmPipeline", () => {
     expect(res.blackboard).toContain("_(shared workspace fallback)_");
     expect(removed).toHaveLength(1);
   });
+
+  test("records shared workspace fallback on blackboard when --worktree is set but projectID is unavailable", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async get() {
+        return {};
+      },
+      async create() {
+        counter++;
+        return { id: `nopid-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "nopid-3") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Synthesis OK" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: `Done ${input.sessionID}` }] }];
+      },
+      async generate() {
+        return { text: "1. Slice A\n2. Slice B" };
+      },
+    };
+
+    const res = await runSwarmPipeline(fakeClient, {
+      sessionID: "parent-no-pid",
+      task: "Refactor module",
+      mode: "fanout",
+      workers: 2,
+      useWorktree: true,
+    });
+
+    expect(res.worktreesUsed).toBe(0);
+    expect(res.blackboard).toContain("_(shared workspace fallback)_");
+  });
 });

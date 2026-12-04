@@ -396,6 +396,8 @@ export async function runSwarmPipeline(
         }),
       );
       throwIfAborted(signal, "Swarm pipeline");
+    } else if (useWorktree) {
+      worktreeFallbacks.fill(true);
     }
 
     await onProgress?.(
