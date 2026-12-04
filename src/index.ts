@@ -24,6 +24,7 @@ import {
 import {
   applyContextHook,
   applyIdleParkGuardHook,
+  getSwarmWorkerSession,
   markSwarmWorkerRead,
 } from "./session-registry.js";
 
@@ -609,6 +610,10 @@ export default Plugin.define({
               type: "string",
               description: "The Swarm board identifier provided in your prompt.",
             },
+            workerId: {
+              type: "string",
+              description: "Optional worker ID (e.g. worker-1) to advance your read cursor.",
+            },
             afterSeq: {
               type: "integer",
               minimum: 0,
@@ -618,9 +623,10 @@ export default Plugin.define({
           required: ["boardId"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as {
             boardId: string;
+            workerId?: string;
             afterSeq?: number;
           };
           const posts = await readBoard(
@@ -628,6 +634,17 @@ export default Plugin.define({
             input.boardId,
             input.afterSeq ?? 0,
           );
+          if (posts.length > 0) {
+            const latestSeq = Math.max(...posts.map((p) => p.seq));
+            const effectiveWorkerId =
+              input.workerId ??
+              (getSwarmWorkerSession(context.sessionID)?.boardId === input.boardId
+                ? getSwarmWorkerSession(context.sessionID)?.workerId
+                : undefined);
+            if (effectiveWorkerId) {
+              markSwarmWorkerRead(input.boardId, effectiveWorkerId, latestSeq);
+            }
+          }
           if (posts.length === 0) {
             return { content: "(no new posts on board)" };
           }

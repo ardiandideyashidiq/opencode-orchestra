@@ -343,13 +343,15 @@ export async function runSwarmPipeline(
   );
   throwIfAborted(signal, "Swarm pipeline");
 
+  let seedSeq = 0;
   if (storage) {
     try {
-      await postToBoard(storage, boardId, {
+      const seedPost = await postToBoard(storage, boardId, {
         author: "coordinator",
         to: "all",
         message: `Mission (${mode}): ${task}\nSlices:\n${slices.map((s, i) => `${i + 1}. worker-${i + 1}: ${s}`).join("\n")}`,
       });
+      seedSeq = seedPost.seq;
     } catch {
       // Non-fatal board seed error
     }
@@ -419,7 +421,13 @@ export async function runSwarmPipeline(
           createdWorktrees[idx],
           undefined,
           storage
-            ? { swarmWorker: { boardId, workerId: `worker-${idx + 1}` } }
+            ? {
+                swarmWorker: {
+                  boardId,
+                  workerId: `worker-${idx + 1}`,
+                  initialSeenSeq: seedSeq,
+                },
+              }
             : undefined,
         ),
       ),

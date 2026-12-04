@@ -304,6 +304,46 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
     }
   });
 
+  test("applyIdleParkGuardHook does not falsely wake on coordinator seed post when initialSeenSeq is set", async () => {
+    const store = new Map<string, unknown>();
+    const storage = {
+      async get(key: string) {
+        return store.get(key);
+      },
+      async set(key: string, value: unknown) {
+        store.set(key, value);
+      },
+      async remove(key: string) {
+        store.delete(key);
+      },
+    };
+
+    const seed = await postToBoard(storage, "b-seed", {
+      author: "coordinator",
+      to: "all",
+      message: "Mission seed",
+    });
+
+    registerSwarmWorkerSession("sw-seed-1", "b-seed", "worker-1", seed.seq);
+    try {
+      const syntheticCalls: unknown[] = [];
+      const woken = await applyIdleParkGuardHook(
+        { sessionID: "sw-seed-1" },
+        storage,
+        {
+          async synthetic(input) {
+            syntheticCalls.push(input);
+            return {};
+          },
+        },
+      );
+      expect(woken).toBe(false);
+      expect(syntheticCalls).toHaveLength(0);
+    } finally {
+      unregisterSwarmWorkerSession("sw-seed-1");
+    }
+  });
+
   test("Teamwork keeps <original_task> strictly verbatim when additionalContext and scopingContext are provided", async () => {
     let counter = 0;
     const prompts: string[] = [];

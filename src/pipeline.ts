@@ -33,6 +33,7 @@ export interface WorkerRuntimeMeta {
   swarmWorker?: {
     boardId: string;
     workerId: string;
+    initialSeenSeq?: number;
   };
 }
 
@@ -138,6 +139,7 @@ export async function runIsolatedWorker(
       targetSessionID,
       runtimeMeta.swarmWorker.boardId,
       runtimeMeta.swarmWorker.workerId,
+      runtimeMeta.swarmWorker.initialSeenSeq ?? 0,
     );
   }
 

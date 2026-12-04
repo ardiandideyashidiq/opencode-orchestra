@@ -37,11 +37,12 @@ export function registerSwarmWorkerSession(
   sessionID: string,
   boardId: string,
   workerId: string,
+  initialSeenSeq = 0,
 ): void {
   swarmWorkerSessions.set(sessionID, {
     boardId,
     workerId,
-    lastSeenSeq: 0,
+    lastSeenSeq: initialSeenSeq,
     parkGuardCount: 0,
   });
 }
