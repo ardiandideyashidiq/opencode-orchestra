@@ -37,16 +37,14 @@ export async function extractConversationContext(
     return undefined;
   }
 
-  // Drop the trailing user turn if it is the current orchestrator/slash-command trigger
-  // so we only capture *prior* turns.
+  // Drop the active turn (the last user message — typically the slash-command /
+  // orchestrator prompt — plus any trailing assistant/tool-call messages) so we
+  // only capture *prior* conversation turns.
   let endIndex = messages.length;
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.type === "user") {
       endIndex = i;
-      break;
-    }
-    if (msg.type === "assistant") {
       break;
     }
   }

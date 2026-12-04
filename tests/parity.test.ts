@@ -55,6 +55,25 @@ describe("Conversation Context & Parity Helpers (src/context.ts)", () => {
     expect(summary).not.toContain("/boost compare it with our plugin");
   });
 
+  test("extractConversationContext drops active orchestrator user prompt even when followed by assistant tool-call message", async () => {
+    const client = {
+      async context() {
+        return [
+          { type: "user", content: [{ type: "text", text: "Earlier question about auth" }] },
+          { type: "assistant", content: [{ type: "text", text: "Auth uses JWT in src/auth.ts" }] },
+          { type: "user", content: [{ type: "text", text: "You are the Boost Orchestrator. Call the `boost` tool..." }] },
+          { type: "assistant", content: [{ type: "text", text: "Calling boost tool now." }] },
+        ];
+      },
+    };
+
+    const summary = await extractConversationContext(client, "parent-2");
+    expect(summary).toContain("Earlier question about auth");
+    expect(summary).toContain("Auth uses JWT in src/auth.ts");
+    expect(summary).not.toContain("You are the Boost Orchestrator");
+    expect(summary).not.toContain("Calling boost tool now.");
+  });
+
   test("mergeAdditionalContext prefers explicit or merges cleanly", () => {
     expect(mergeAdditionalContext("Explicit ctx", undefined)).toBe("Explicit ctx");
     expect(mergeAdditionalContext(undefined, "Parent ctx")).toBe("Parent ctx");
