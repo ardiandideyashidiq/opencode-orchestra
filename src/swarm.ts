@@ -113,7 +113,7 @@ export function buildSwarmWorkerPrompt(
   additionalContext?: string,
 ): string {
   const boardSection = boardId
-    ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
+    ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` (with \`workerId="${workerId}"\`, optional \`channel\`) at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`, optional \`channel\`, and \`@worker-N\` mentions to tag peers).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
     : "";
 
   return `You are **Swarm Worker (${workerId})** in stage **${stageLabel}**.

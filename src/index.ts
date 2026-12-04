@@ -589,9 +589,13 @@ export default Plugin.define({
               type: "string",
               description: "Optional recipient (e.g. all, worker-2, coordinator).",
             },
+            channel: {
+              type: "string",
+              description: "Optional channel name (default 'general', e.g. 'findings', 'blockers', 'handoffs').",
+            },
             message: {
               type: "string",
-              description: "Concise status, finding, or blocker to share.",
+              description: "Concise status, finding, or blocker to share. Supports @worker-N mentions.",
             },
           },
           required: ["boardId", "author", "message"],
@@ -602,15 +606,17 @@ export default Plugin.define({
             boardId: string;
             author: string;
             to?: string;
+            channel?: string;
             message: string;
           };
           const post = await postToBoard(ctx.storage, input.boardId, {
             author: input.author,
             to: input.to,
+            channel: input.channel,
             message: input.message,
           });
           return {
-            content: `Posted #${post.seq} to board ${input.boardId}.`,
+            content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}.`,
           };
         },
       });
@@ -630,6 +636,10 @@ export default Plugin.define({
               type: "string",
               description: "Optional worker ID (e.g. worker-1) to advance your read cursor.",
             },
+            channel: {
+              type: "string",
+              description: "Optional channel filter (e.g. 'general', 'findings', 'blockers').",
+            },
             afterSeq: {
               type: "integer",
               minimum: 0,
@@ -643,12 +653,14 @@ export default Plugin.define({
           const input = rawInput as {
             boardId: string;
             workerId?: string;
+            channel?: string;
             afterSeq?: number;
           };
           const posts = await readBoard(
             ctx.storage,
             input.boardId,
             input.afterSeq ?? 0,
+            input.channel,
           );
           if (posts.length > 0) {
             const latestSeq = Math.max(...posts.map((p) => p.seq));
@@ -668,7 +680,7 @@ export default Plugin.define({
             content: posts
               .map(
                 (p) =>
-                  `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                  `#${p.seq}${p.channel && p.channel !== "general" ? ` [#${p.channel}]` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
               )
               .join("\n"),
           };

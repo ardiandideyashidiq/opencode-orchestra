@@ -8,8 +8,19 @@ export interface BoardPost {
   seq: number;
   author: string;
   to?: string;
+  channel?: string;
+  mentions?: string[];
   message: string;
   timestamp: number;
+}
+
+export function parseMentions(message: string): string[] {
+  const matches = message.matchAll(/(?:^|[^a-zA-Z0-9_])@([a-zA-Z0-9_-]+)/g);
+  const found = new Set<string>();
+  for (const m of matches) {
+    if (m[1]) found.add(m[1]);
+  }
+  return Array.from(found);
 }
 
 export interface TeamworkRunState {
@@ -37,11 +48,15 @@ export async function readBoard(
   storage: PluginStorage,
   boardId: string,
   afterSeq = 0,
+  channel?: string,
 ): Promise<BoardPost[]> {
   const raw = await storage.get(boardKey(boardId));
   if (!Array.isArray(raw)) return [];
   return (raw as BoardPost[]).filter(
-    (p) => typeof p?.seq === "number" && p.seq > afterSeq,
+    (p) =>
+      typeof p?.seq === "number" &&
+      p.seq > afterSeq &&
+      (!channel || (p.channel ?? "general") === channel),
   );
 }
 
@@ -59,10 +74,13 @@ export async function postToBoard(
       existing.length > 0
         ? Math.max(0, ...existing.map((p) => p.seq)) + 1
         : 1;
+    const mentions = parseMentions(entry.message);
     const post: BoardPost = {
       seq: nextSeq,
       author: entry.author,
       ...(entry.to ? { to: entry.to } : {}),
+      ...(entry.channel ? { channel: entry.channel } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
       message: entry.message,
       timestamp: Date.now(),
     };
@@ -85,6 +103,7 @@ export interface BoardHead {
   latestSeq: number;
   totalPosts: number;
   authors: string[];
+  channels: string[];
   lastUpdatedAt?: number;
 }
 
@@ -96,6 +115,9 @@ export async function getBoardHead(
   const latestSeq =
     posts.length > 0 ? Math.max(0, ...posts.map((p) => p.seq)) : 0;
   const authors = Array.from(new Set(posts.map((p) => p.author)));
+  const channels = Array.from(
+    new Set(posts.map((p) => p.channel ?? "general")),
+  );
   const lastUpdatedAt =
     posts.length > 0 ? posts[posts.length - 1]?.timestamp : undefined;
   return {
@@ -103,6 +125,7 @@ export async function getBoardHead(
     latestSeq,
     totalPosts: posts.length,
     authors,
+    channels,
     ...(lastUpdatedAt !== undefined ? { lastUpdatedAt } : {}),
   };
 }
@@ -127,7 +150,11 @@ export async function checkPeerWait(
   const unreadForWorker = allNew.filter(
     (p) =>
       p.author !== workerId &&
-      (!p.to || p.to === "all" || p.to === workerId),
+      (!p.to ||
+        p.to === "all" ||
+        p.to === workerId ||
+        (Array.isArray(p.mentions) &&
+          (p.mentions.includes(workerId) || p.mentions.includes("all")))),
   );
   return {
     boardId,

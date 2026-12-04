@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import {
   checkPeerWait,
   getBoardHead,
+  parseMentions,
   postToBoard,
+  readBoard,
   type PluginStorage,
 } from "../src/board.js";
 import {
@@ -480,5 +482,37 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
 
     expect(res.roundsExecuted).toBe(1);
     expect(res.verificationVerdict).toBe("PASS");
+  });
+
+  test("Swarm board supports multi-channel filtering and @mention peer routing", async () => {
+    const storage = createMemoryStorage();
+    expect(parseMentions("cc @worker-2 and @worker-3 (not email@example.com)")).toEqual([
+      "worker-2",
+      "worker-3",
+    ]);
+
+    await postToBoard(storage, "b-chan", {
+      author: "worker-1",
+      channel: "findings",
+      to: "worker-3",
+      message: "Found schema mismatch, alerting @worker-2 as well",
+    });
+    await postToBoard(storage, "b-chan", {
+      author: "worker-1",
+      channel: "blockers",
+      message: "Blocked on migration",
+    });
+
+    const findings = await readBoard(storage, "b-chan", 0, "findings");
+    expect(findings).toHaveLength(1);
+    expect(findings[0]?.channel).toBe("findings");
+
+    const head = await getBoardHead(storage, "b-chan");
+    expect(head.channels.sort()).toEqual(["blockers", "findings"]);
+
+    // Even though post #1 had to="worker-3", @worker-2 mention makes it visible in checkPeerWait for worker-2
+    const wait = await checkPeerWait(storage, "b-chan", "worker-2", 0);
+    expect(wait.hasUnreadPeerActivity).toBe(true);
+    expect(wait.unreadForWorker.map((p) => p.seq)).toEqual([1, 2]);
   });
 });
