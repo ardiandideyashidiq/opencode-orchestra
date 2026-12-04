@@ -2,6 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { postToBoard, readBoard, type PluginStorage } from "../src/board.js";
 import plugin from "../src/index.js";
 import { runIsolatedWorker, type BoostSessionClient } from "../src/pipeline.js";
+import {
+  isCoordinatorSession,
+  registerCoordinatorSession,
+  registerReadOnlySession,
+  isReadOnlySession,
+} from "../src/session-registry.js";
 import { runSwarmPipeline } from "../src/swarm.js";
 import { runTeamworkPipeline } from "../src/teamwork.js";
 
@@ -464,5 +470,65 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
     } finally {
       process.off("unhandledRejection", onUnhandled);
     }
+  });
+
+  test("plugin.setup returns a Cleanup handler that disposes registrations and resets session registry", async () => {
+    const disposed: string[] = [];
+    const fakeCtx: any = {
+      options: {},
+      location: { directory: "/tmp/proj" },
+      storage: createMemoryStorage(),
+      session: {
+        async prompt() {
+          return {};
+        },
+        async hook(name: string) {
+          return {
+            dispose: async () => {
+              disposed.push(`hook:${name}`);
+            },
+          };
+        },
+      },
+      command: {
+        async transform() {
+          return {
+            dispose: async () => {
+              disposed.push("command");
+            },
+          };
+        },
+        async reload() {},
+      },
+      tool: {
+        async transform() {
+          return {
+            dispose: async () => {
+              disposed.push("tool");
+            },
+          };
+        },
+        async reload() {},
+      },
+    };
+
+    const cleanup = await plugin.setup(fakeCtx);
+    expect(typeof cleanup).toBe("function");
+
+    registerCoordinatorSession("cleanup-coord", "boost");
+    registerReadOnlySession("cleanup-ro");
+    expect(isCoordinatorSession("cleanup-coord")).toBe(true);
+    expect(isReadOnlySession("cleanup-ro")).toBe(true);
+
+    await cleanup!();
+
+    expect(disposed.sort()).toEqual([
+      "command",
+      "hook:context",
+      "hook:experimental.idle",
+      "tool",
+    ]);
+    expect(isCoordinatorSession("cleanup-coord")).toBe(false);
+    expect(isReadOnlySession("cleanup-ro")).toBe(false);
   });
 });

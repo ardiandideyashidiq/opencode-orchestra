@@ -127,6 +127,12 @@ export function isReadOnlySession(sessionID: string): boolean {
   return readOnlySessions.has(sessionID);
 }
 
+export function resetSessionRegistry(): void {
+  readOnlySessions.clear();
+  swarmWorkerSessions.clear();
+  coordinatorSessions.clear();
+}
+
 export function registerSwarmWorkerSession(
   sessionID: string,
   boardId: string,

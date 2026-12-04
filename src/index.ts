@@ -29,6 +29,7 @@ import {
   getSwarmWorkerSession,
   markSwarmWorkerRead,
   registerCoordinatorSession,
+  resetSessionRegistry,
   unregisterCoordinatorSession,
 } from "./session-registry.js";
 
@@ -162,11 +163,12 @@ export default Plugin.define({
     const pluginCfg = readPluginConfig(
       ctx.options as unknown as Record<string, unknown>,
     );
+    const registrations: Array<{ readonly dispose: () => Promise<void> }> = [];
 
     const formatModelSpec = (ref: ModelRef | undefined): string | undefined =>
       ref ? `${ref.providerID}/${ref.id}` : undefined;
 
-    await ctx.command.transform((editor) => {
+    const cmdReg = await ctx.command.transform((editor) => {
       editor.add({
         name: "boost",
         description:
@@ -339,8 +341,9 @@ export default Plugin.define({
         },
       });
     });
+    if (cmdReg) registrations.push(cmdReg);
 
-    await ctx.tool.transform((editor) => {
+    const toolReg = await ctx.tool.transform((editor) => {
       editor.add({
         name: "boost",
         description:
@@ -773,18 +776,26 @@ export default Plugin.define({
         },
       });
     });
+    if (toolReg) registrations.push(toolReg);
 
     if (typeof ctx.session.hook === "function") {
-      await ctx.session.hook("context", async (event) => {
+      const ctxHookReg = await ctx.session.hook("context", async (event) => {
         await applyContextHook(event, ctx.storage);
       });
-      await ctx.session.hook("experimental.idle", async (event) => {
+      if (ctxHookReg) registrations.push(ctxHookReg);
+      const idleHookReg = await ctx.session.hook("experimental.idle", async (event) => {
         clearCoordinatorOnIdle(event.sessionID);
         await applyIdleParkGuardHook(event, ctx.storage, ctx.session);
       });
+      if (idleHookReg) registrations.push(idleHookReg);
     }
 
     await ctx.command.reload();
     await ctx.tool.reload();
+
+    return async () => {
+      await Promise.allSettled(registrations.map((reg) => reg.dispose()));
+      resetSessionRegistry();
+    };
   },
 });
