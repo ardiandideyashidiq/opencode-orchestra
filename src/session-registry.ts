@@ -165,6 +165,27 @@ export function markSwarmWorkerRead(
   }
 }
 
+/**
+ * Advances a worker's `lastSeenSeq` to `postSeq` after posting its own message,
+ * only when the worker was already caught up (`lastSeenSeq === postSeq - 1`),
+ * preventing self-notification noise without skipping unread peer posts.
+ */
+export function advanceSwarmWorkerOnOwnPost(
+  boardId: string,
+  workerId: string,
+  postSeq: number,
+): void {
+  for (const meta of swarmWorkerSessions.values()) {
+    if (
+      meta.boardId === boardId &&
+      meta.workerId === workerId &&
+      meta.lastSeenSeq === postSeq - 1
+    ) {
+      meta.lastSeenSeq = postSeq;
+    }
+  }
+}
+
 export interface ContextHookEventLike {
   readonly sessionID: string;
   system: Array<{ type: string; text?: string }>;

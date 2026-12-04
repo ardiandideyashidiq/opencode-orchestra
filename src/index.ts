@@ -22,6 +22,7 @@ import {
   type TeamworkPipelineResult,
 } from "./teamwork.js";
 import {
+  advanceSwarmWorkerOnOwnPost,
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
@@ -621,6 +622,7 @@ export default Plugin.define({
             channel: input.channel,
             message: input.message,
           });
+          advanceSwarmWorkerOnOwnPost(input.boardId, input.author, post.seq);
           return {
             content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}.`,
           };

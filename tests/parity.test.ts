@@ -15,9 +15,11 @@ import {
 import { parseTeamworkArgs } from "../src/parser.js";
 import { runBoostPipeline, type BoostSessionClient } from "../src/pipeline.js";
 import {
+  advanceSwarmWorkerOnOwnPost,
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
+  getSwarmWorkerSession,
   isCoordinatorSession,
   registerCoordinatorSession,
   registerReadOnlySession,
@@ -637,5 +639,36 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
 
     expect(res.roundsExecuted).toBe(2);
     expect(res.verificationVerdict).toBe("PASS");
+  });
+
+  test("advanceSwarmWorkerOnOwnPost advances lastSeenSeq only when caught up", async () => {
+    const storage = createMemoryStorage();
+    registerSwarmWorkerSession("sw-own-1", "board-own", "worker-1", 0);
+    registerSwarmWorkerSession("sw-own-2", "board-own", "worker-2", 0);
+    try {
+      const p1 = await postToBoard(storage, "board-own", {
+        author: "worker-1",
+        message: "My own post",
+      });
+      // worker-1 was at 0 === p1.seq - 1 -> advances to 1
+      advanceSwarmWorkerOnOwnPost("board-own", "worker-1", p1.seq);
+      expect(getSwarmWorkerSession("sw-own-1")?.lastSeenSeq).toBe(1);
+
+      // Context hook for worker-1 should NOT emit a self-notification
+      const ev1 = { sessionID: "sw-own-1", system: [] as Array<{ type: string; text?: string }>, tools: {} };
+      await applyContextHook(ev1, storage);
+      expect(ev1.system).toHaveLength(0);
+
+      // worker-2 is still at 0, posts p2 (seq=2): lastSeenSeq (0) !== p2.seq - 1 (1) -> stays 0
+      const p2 = await postToBoard(storage, "board-own", {
+        author: "worker-2",
+        message: "Second post before reading p1",
+      });
+      advanceSwarmWorkerOnOwnPost("board-own", "worker-2", p2.seq);
+      expect(getSwarmWorkerSession("sw-own-2")?.lastSeenSeq).toBe(0);
+    } finally {
+      unregisterSwarmWorkerSession("sw-own-1");
+      unregisterSwarmWorkerSession("sw-own-2");
+    }
   });
 });
