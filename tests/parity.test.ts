@@ -671,4 +671,64 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
       unregisterSwarmWorkerSession("sw-own-2");
     }
   });
+
+  test("runBoostPipeline uses generalized unresolved-gap feedback message on spot-check retry", async () => {
+    let counter = 0;
+    const prompts: string[] = [];
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `gap-${counter}` };
+      },
+      async prompt(input) {
+        prompts.push(input.text);
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "gap-1") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Initial work" }] }];
+        }
+        if (input.sessionID === "gap-2") {
+          return [
+            {
+              type: "assistant",
+              content: [
+                {
+                  type: "text",
+                  text: "## 3. Verification Record\n- Shallow Verification: Manual eyeball only\n## 4. Known Issues\nNone",
+                },
+              ],
+            },
+          ];
+        }
+        if (input.sessionID === "gap-3" || input.sessionID === "gap-5") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nLooks ok." }] }];
+        }
+        return [
+          {
+            type: "assistant",
+            content: [
+              {
+                type: "text",
+                text: "## 3. Verification Record\n- Deep Verification: Full test suite\n- Shallow Verification: None\n## 4. Known Issues\nNone",
+              },
+            ],
+          },
+        ];
+      },
+    };
+
+    const res = await runBoostPipeline(fakeClient, {
+      sessionID: "parent-gap",
+      task: "Fix cache",
+      mode: "coder",
+      improvementRounds: 1,
+      maxExtraVerificationRounds: 1,
+    });
+
+    expect(res.verificationVerdict).toBe("PASS");
+    expect(prompts[3]).toContain("Worker report still contains unresolved gaps");
+    expect(prompts[3]).not.toContain("still lists a Fatal Functional Bug");
+  });
 });

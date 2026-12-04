@@ -350,8 +350,8 @@ export async function runBoostPipeline(
     const decision = parseVerificationDecision(verifyResult.text);
     verificationNote = decision.reason;
 
-    const reportFlagsFatal = hasReportUnresolvedGaps(currentReport);
-    if (decision.passed && !reportFlagsFatal) {
+    const reportHasUnresolvedGaps = hasReportUnresolvedGaps(currentReport);
+    if (decision.passed && !reportHasUnresolvedGaps) {
       verificationVerdict = "PASS";
       break;
     }
@@ -362,7 +362,7 @@ export async function runBoostPipeline(
       const fixRound = roundsExecuted;
       const feedbackReason = !decision.passed
         ? decision.reason
-        : `${decision.reason}\n\nWorker report still lists a Fatal Functional Bug under Known Issues.`;
+        : `${decision.reason}\n\nWorker report still contains unresolved gaps (e.g., Fatal/Critical/Blocking issues, Shallow Verification, Remaining Questions & Gaps, or a FAIL verdict).`;
       await onProgress?.(
         `Phase 3/3 (${labelPrefix}): Spot-check found gaps; running targeted Improvement Worker #${fixRound}...`,
       );
