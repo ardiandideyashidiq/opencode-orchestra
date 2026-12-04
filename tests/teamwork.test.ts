@@ -436,4 +436,45 @@ describe("runTeamworkPipeline", () => {
     expect(res.qaRoundsExecuted).toBe(0);
     expect(res.childSessionIDs).toHaveLength(3);
   });
+
+  test("settles sibling workers before rejecting on failure in discover, audit, and swe gate", async () => {
+    for (const mode of ["discover", "audit", "swe"] as const) {
+      let counter = 0;
+      let siblingSettled = false;
+      const failOnIndex = mode === "swe" ? 2 : 1;
+      const slowIndex = failOnIndex + 1;
+
+      const fakeClient: BoostSessionClient = {
+        async create() {
+          counter++;
+          return { id: `${mode}-s-${counter}` };
+        },
+        async prompt() {
+          return {};
+        },
+        async wait(input) {
+          if (input.sessionID === `${mode}-s-${failOnIndex}`) {
+            throw new Error(`${mode} primary failed`);
+          }
+          if (input.sessionID === `${mode}-s-${slowIndex}`) {
+            await new Promise((r) => setTimeout(r, 15));
+            siblingSettled = true;
+          }
+        },
+        async context() {
+          return [{ type: "assistant", content: [{ type: "text", text: "OK" }] }];
+        },
+      };
+
+      await expect(
+        runTeamworkPipeline(fakeClient, {
+          sessionID: `parent-${mode}-settle`,
+          task: `Run ${mode}`,
+          mode,
+        }),
+      ).rejects.toThrow(`${mode} primary failed`);
+
+      expect(siblingSettled).toBe(true);
+    }
+  });
 });

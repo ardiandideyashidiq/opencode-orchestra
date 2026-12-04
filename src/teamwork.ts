@@ -408,6 +408,19 @@ async function resolveTeamworkMode(
   }
 }
 
+async function settleWorkerPair<T extends { sessionID: string }>(
+  first: Promise<T>,
+  second: Promise<T>,
+  childSessionIDs: string[],
+): Promise<[T, T]> {
+  const [r1, r2] = await Promise.allSettled([first, second]);
+  if (r1.status === "fulfilled") childSessionIDs.push(r1.value.sessionID);
+  if (r2.status === "fulfilled") childSessionIDs.push(r2.value.sessionID);
+  if (r1.status === "rejected") throw r1.reason;
+  if (r2.status === "rejected") throw r2.reason;
+  return [r1.value, r2.value];
+}
+
 export async function runTeamworkPipeline(
   sessionClient: BoostSessionClient,
   options: TeamworkPipelineOptions,
@@ -484,7 +497,7 @@ export async function runTeamworkPipeline(
       await onProgress?.(
         "Teamwork Duo Discovery: Dispatching Explorer & Empirical Challenger in parallel...",
       );
-      const [explorerRes, challengerRes] = await Promise.all([
+      const [explorerRes, challengerRes] = await settleWorkerPair(
         runIsolatedWorker(
           sessionClient,
           sessionID,
@@ -507,8 +520,8 @@ export async function runTeamworkPipeline(
           undefined,
           { readOnly: true },
         ),
-      ]);
-      childSessionIDs.push(explorerRes.sessionID, challengerRes.sessionID);
+        childSessionIDs,
+      );
 
       await onProgress?.(
         "Teamwork Duo Discovery: Knowledge Curator synthesizing findings...",
@@ -552,7 +565,7 @@ export async function runTeamworkPipeline(
       await onProgress?.(
         "Teamwork Audit Track: Dispatching Forensic Auditor & Victory Auditor in parallel...",
       );
-      const [forensicRes, victoryRes] = await Promise.all([
+      const [forensicRes, victoryRes] = await settleWorkerPair(
         runIsolatedWorker(
           sessionClient,
           sessionID,
@@ -575,8 +588,8 @@ export async function runTeamworkPipeline(
           undefined,
           { readOnly: true },
         ),
-      ]);
-      childSessionIDs.push(forensicRes.sessionID, victoryRes.sessionID);
+        childSessionIDs,
+      );
 
       const forensicDecision = parseVerificationDecision(forensicRes.text);
       const victoryDecision = parseVerificationDecision(victoryRes.text);
@@ -847,7 +860,7 @@ export async function runTeamworkPipeline(
         `Teamwork SWE: Running parallel Gate Reviewer & Critic (check #${attempt + 1})...`,
       );
 
-      const [reviewerRes, criticRes] = await Promise.all([
+      const [reviewerRes, criticRes] = await settleWorkerPair(
         runIsolatedWorker(
           sessionClient,
           sessionID,
@@ -870,8 +883,8 @@ export async function runTeamworkPipeline(
           undefined,
           { readOnly: true },
         ),
-      ]);
-      childSessionIDs.push(reviewerRes.sessionID, criticRes.sessionID);
+        childSessionIDs,
+      );
 
       const revDecision = parseVerificationDecision(reviewerRes.text);
       const critDecision = parseVerificationDecision(criticRes.text);
