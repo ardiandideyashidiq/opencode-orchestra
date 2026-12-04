@@ -80,10 +80,16 @@ describe("Conversation Context & Parity Helpers (src/context.ts)", () => {
     expect(mergeAdditionalContext("Explicit", "Parent")).toContain("Prior Conversation Excerpt");
   });
 
-  test("hasReportUnresolvedGaps flags Fatal Functional Bug in Known Issues", () => {
+  test("hasReportUnresolvedGaps flags Fatal Functional Bug, Shallow Verification, Critical/Blocking, and FAIL verdicts", () => {
     const withFatal = "## 4. Known Issues\n- `Fatal Functional Bug` — crashes on empty input\n## 5. Untested Edge Cases";
-    const clean = "## 4. Known Issues\nNone\n## 5. Untested Edge Cases";
+    const withShallow = "## 4. Known Issues\n- `Shallow Verification` — only eyeballed\n## 5. Untested Edge Cases";
+    const withCritical = "## 4. Known Issues\n- Critical: auth bypass on empty token\n## 5. Untested Edge Cases";
+    const withShallowVerification = "## 3. Verification Record\n- **Shallow Verification:** Manual smoke test only\n## 4. Known Issues\nNone";
+    const clean = "## 3. Verification Record\n- **Deep Verification:** All 50 tests pass\n- **Shallow Verification:** None\n## 4. Known Issues\nNone\n## 5. Untested Edge Cases";
     expect(hasReportUnresolvedGaps(withFatal)).toBe(true);
+    expect(hasReportUnresolvedGaps(withShallow)).toBe(true);
+    expect(hasReportUnresolvedGaps(withCritical)).toBe(true);
+    expect(hasReportUnresolvedGaps(withShallowVerification)).toBe(true);
     expect(hasReportUnresolvedGaps(clean)).toBe(false);
   });
 });

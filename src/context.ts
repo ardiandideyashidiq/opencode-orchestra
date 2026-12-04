@@ -91,18 +91,50 @@ export function mergeAdditionalContext(
 
 /**
  * Heuristic check for whether a worker report still flags material unresolved
- * issues (e.g. Fatal Functional Bug, Shallow Verification) that warrant an
- * extra improvement round when budget remains.
+ * issues (e.g. Fatal Functional Bug, Shallow Verification, Critical/Blocking
+ * findings, or failed verification verdicts) that warrant an extra improvement
+ * round when budget remains.
  */
 export function hasReportUnresolvedGaps(report: string): boolean {
+  if (!report.trim()) return true;
+
+  // Explicit failure verdicts anywhere in the report
+  if (/\bVERDICT\s*:\s*FAIL\b/i.test(report)) {
+    return true;
+  }
+
+  // Known Issues / Findings section
   const knownIssuesMatch = report.match(
-    /##\s*4\.\s*Known Issues([\s\S]*?)(?=##\s*5\.|$)/i,
+    /##\s*(?:\d+\.\s*)?(?:Known Issues|Remaining Issues|Findings)([\s\S]*?)(?=\n##\s|$)/i,
   );
   if (knownIssuesMatch) {
-    const body = knownIssuesMatch[1] ?? "";
-    if (/\bFatal Functional Bug\b/i.test(body)) {
+    const body = (knownIssuesMatch[1] ?? "").trim();
+    if (body && !/^(?:-\s*)?(?:none|n\/a|no known issues)\.?$/i.test(body)) {
+      if (
+        /\bFatal Functional Bug\b/i.test(body) ||
+        /\bShallow Verification\b/i.test(body) ||
+        /\b(?:Critical|Blocking)\b/i.test(body)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // Verification Record section: flag non-empty Shallow Verification or Unverified aspects
+  const verificationMatch = report.match(
+    /##\s*(?:\d+\.\s*)?Verification(?:\s+Record)?([\s\S]*?)(?=\n##\s|$)/i,
+  );
+  if (verificationMatch) {
+    const body = verificationMatch[1] ?? "";
+    const shallowLine = body.match(/Shallow Verification[^:\n]*:\s*(.+)/i);
+    if (
+      shallowLine &&
+      shallowLine[1] &&
+      !/^(?:none|n\/a|no|nothing|-)\.?$/i.test(shallowLine[1].trim().replace(/^\*+|\*+$/g, "").trim())
+    ) {
       return true;
     }
   }
+
   return false;
 }
