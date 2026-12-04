@@ -22,10 +22,28 @@ export interface SwarmWorkerMeta {
   parkGuardCount: number;
 }
 
+export type CoordinatorRole = "boost" | "teamwork" | "swarm";
+
 const MAX_PARK_GUARD_WAKES = 2;
 
 const readOnlySessions = new Set<string>();
 const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
+const coordinatorSessions = new Map<string, CoordinatorRole>();
+
+export function registerCoordinatorSession(
+  sessionID: string,
+  role: CoordinatorRole,
+): void {
+  coordinatorSessions.set(sessionID, role);
+}
+
+export function unregisterCoordinatorSession(sessionID: string): void {
+  coordinatorSessions.delete(sessionID);
+}
+
+export function isCoordinatorSession(sessionID: string): boolean {
+  return coordinatorSessions.has(sessionID);
+}
 
 export function registerReadOnlySession(sessionID: string): void {
   readOnlySessions.add(sessionID);
@@ -98,6 +116,14 @@ export async function applyContextHook(
         delete event.tools[toolName];
       }
     }
+  }
+
+  const coordinatorRole = coordinatorSessions.get(event.sessionID);
+  if (coordinatorRole) {
+    event.system.push({
+      type: "text",
+      text: `[Orchestrator Role Reminder (${coordinatorRole})] You are the Orchestrator. Delegate implementation/investigation to the \`${coordinatorRole}\` tool rather than performing edits or deep exploration directly, then synthesize and spot-check the final result.`,
+    });
   }
 
   const swarmMeta = swarmWorkerSessions.get(event.sessionID);

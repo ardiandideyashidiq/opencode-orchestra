@@ -15,8 +15,10 @@ import { runBoostPipeline, type BoostSessionClient } from "../src/pipeline.js";
 import {
   applyContextHook,
   applyIdleParkGuardHook,
+  registerCoordinatorSession,
   registerReadOnlySession,
   registerSwarmWorkerSession,
+  unregisterCoordinatorSession,
   unregisterReadOnlySession,
   unregisterSwarmWorkerSession,
 } from "../src/session-registry.js";
@@ -410,5 +412,73 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
     expect(prompts[0]).toContain("<original_task>\nReview auth middleware\n</original_task>");
     expect(prompts[0]).toContain("<additional_context>\nEarlier turn discussed JWT rotation\n</additional_context>");
     expect(prompts[0]).toContain("<scoping_context>\nFocus on token expiry only\n</scoping_context>");
+  });
+
+  test("applyContextHook injects Coordinator Role Reminder for active coordinator sessions", async () => {
+    registerCoordinatorSession("coord-sess", "boost");
+    try {
+      const event = {
+        sessionID: "coord-sess",
+        system: [] as Array<{ type: string; text?: string }>,
+        tools: {},
+      };
+      await applyContextHook(event);
+      expect(event.system).toHaveLength(1);
+      expect(event.system[0]?.text).toContain("Orchestrator Role Reminder (boost)");
+    } finally {
+      unregisterCoordinatorSession("coord-sess");
+    }
+
+    const afterEvent = {
+      sessionID: "coord-sess",
+      system: [] as Array<{ type: string; text?: string }>,
+      tools: {},
+    };
+    await applyContextHook(afterEvent);
+    expect(afterEvent.system).toHaveLength(0);
+  });
+
+  test("runBoostPipeline stops improvement rounds early when report has no unresolved gaps", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `early-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "early-3") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nClean." }] }];
+        }
+        return [
+          {
+            type: "assistant",
+            content: [
+              {
+                type: "text",
+                text: "## 3. Verification Record\n- Deep Verification: All tests pass\n- Shallow Verification: None\n## 4. Known Issues\nNone",
+              },
+            ],
+          },
+        ];
+      },
+      async generate() {
+        return { text: "coder" };
+      },
+    };
+
+    const res = await runBoostPipeline(fakeClient, {
+      sessionID: "parent-early",
+      task: "Fix parser",
+      mode: "coder",
+      improvementRounds: 3,
+      maxExtraVerificationRounds: 0,
+    });
+
+    expect(res.roundsExecuted).toBe(1);
+    expect(res.verificationVerdict).toBe("PASS");
   });
 });

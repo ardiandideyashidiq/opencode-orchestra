@@ -26,6 +26,8 @@ import {
   applyIdleParkGuardHook,
   getSwarmWorkerSession,
   markSwarmWorkerRead,
+  registerCoordinatorSession,
+  unregisterCoordinatorSession,
 } from "./session-registry.js";
 
 interface PluginConfig {
@@ -182,6 +184,7 @@ export default Plugin.define({
               : {}),
           };
 
+          registerCoordinatorSession(sessionID, "boost");
           await ctx.session.prompt({
             ...prompt,
             sessionID,
@@ -254,6 +257,7 @@ export default Plugin.define({
             return;
           }
 
+          registerCoordinatorSession(sessionID, "teamwork");
           await ctx.session.prompt({
             ...prompt,
             sessionID,
@@ -380,25 +384,29 @@ export default Plugin.define({
             model?: string;
           };
 
-          const result = await runBoostPipeline(ctx.session, {
-            sessionID: context.sessionID,
-            task: input.task,
-            additionalContext: input.additionalContext,
-            continueSessionID: input.continueSessionID,
-            mode: input.mode ?? pluginCfg.defaultMode,
-            improvementRounds: input.rounds ?? pluginCfg.improvementRounds,
-            maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
-            modelOverride:
-              parseModelRef(input.model) ?? pluginCfg.modelOverride,
-            signal: context.signal,
-            onProgress: async (status) => {
-              await context.progress({ status });
-            },
-          });
+          try {
+            const result = await runBoostPipeline(ctx.session, {
+              sessionID: context.sessionID,
+              task: input.task,
+              additionalContext: input.additionalContext,
+              continueSessionID: input.continueSessionID,
+              mode: input.mode ?? pluginCfg.defaultMode,
+              improvementRounds: input.rounds ?? pluginCfg.improvementRounds,
+              maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
+              modelOverride:
+                parseModelRef(input.model) ?? pluginCfg.modelOverride,
+              signal: context.signal,
+              onProgress: async (status) => {
+                await context.progress({ status });
+              },
+            });
 
-          return {
-            content: formatBoostOutput(result),
-          };
+            return {
+              content: formatBoostOutput(result),
+            };
+          } finally {
+            unregisterCoordinatorSession(context.sessionID);
+          }
         },
       });
 
@@ -459,26 +467,30 @@ export default Plugin.define({
             model?: string;
           };
 
-          const result = await runTeamworkPipeline(ctx.session, {
-            sessionID: context.sessionID,
-            task: input.task,
-            additionalContext: input.additionalContext,
-            mode: input.mode ?? pluginCfg.teamworkDefaultMode,
-            maxQaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
-            workers: input.workers ?? pluginCfg.teamworkWorkers,
-            scopingContext: input.scopingContext,
-            storage: ctx.storage,
-            modelOverride:
-              parseModelRef(input.model) ?? pluginCfg.modelOverride,
-            signal: context.signal,
-            onProgress: async (status) => {
-              await context.progress({ status });
-            },
-          });
+          try {
+            const result = await runTeamworkPipeline(ctx.session, {
+              sessionID: context.sessionID,
+              task: input.task,
+              additionalContext: input.additionalContext,
+              mode: input.mode ?? pluginCfg.teamworkDefaultMode,
+              maxQaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
+              workers: input.workers ?? pluginCfg.teamworkWorkers,
+              scopingContext: input.scopingContext,
+              storage: ctx.storage,
+              modelOverride:
+                parseModelRef(input.model) ?? pluginCfg.modelOverride,
+              signal: context.signal,
+              onProgress: async (status) => {
+                await context.progress({ status });
+              },
+            });
 
-          return {
-            content: formatTeamworkOutput(result),
-          };
+            return {
+              content: formatTeamworkOutput(result),
+            };
+          } finally {
+            unregisterCoordinatorSession(context.sessionID);
+          }
         },
       });
 
@@ -531,26 +543,30 @@ export default Plugin.define({
             model?: string;
           };
 
-          const result = await runSwarmPipeline(ctx.session, {
-            sessionID: context.sessionID,
-            task: input.task,
-            additionalContext: input.additionalContext,
-            mode: input.mode ?? pluginCfg.swarmDefaultMode,
-            workers: input.workers ?? pluginCfg.swarmWorkers,
-            useWorktree: input.useWorktree ?? false,
-            storage: ctx.storage,
-            worktree: ctx.worktree,
-            modelOverride:
-              parseModelRef(input.model) ?? pluginCfg.modelOverride,
-            signal: context.signal,
-            onProgress: async (status) => {
-              await context.progress({ status });
-            },
-          });
+          try {
+            const result = await runSwarmPipeline(ctx.session, {
+              sessionID: context.sessionID,
+              task: input.task,
+              additionalContext: input.additionalContext,
+              mode: input.mode ?? pluginCfg.swarmDefaultMode,
+              workers: input.workers ?? pluginCfg.swarmWorkers,
+              useWorktree: input.useWorktree ?? false,
+              storage: ctx.storage,
+              worktree: ctx.worktree,
+              modelOverride:
+                parseModelRef(input.model) ?? pluginCfg.modelOverride,
+              signal: context.signal,
+              onProgress: async (status) => {
+                await context.progress({ status });
+              },
+            });
 
-          return {
-            content: formatSwarmOutput(result),
-          };
+            return {
+              content: formatSwarmOutput(result),
+            };
+          } finally {
+            unregisterCoordinatorSession(context.sessionID);
+          }
         },
       });
 

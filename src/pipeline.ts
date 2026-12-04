@@ -313,6 +313,13 @@ export async function runBoostPipeline(
     );
     childSessionIDs.push(impResult.sessionID);
     currentReport = impResult.text;
+
+    if (round < improvementRounds && !hasReportUnresolvedGaps(currentReport)) {
+      await onProgress?.(
+        `Phase 2/3 (${labelPrefix}): Improvement #${round} report is clean — stopping improvement rounds early.`,
+      );
+      break;
+    }
   }
 
   // Phase 3: Independent Orchestrator Verification
