@@ -109,7 +109,10 @@ export function hasReportUnresolvedGaps(report: string): boolean {
   );
   if (knownIssuesMatch) {
     const body = (knownIssuesMatch[1] ?? "").trim();
-    if (body && !/^(?:-\s*)?(?:none|n\/a|no known issues)\.?$/i.test(body)) {
+    if (
+      body &&
+      !/^(?:-\s*)?(?:none|n\/a|no known issues)(?:\s*\([^)]*\))?\.?$/i.test(body)
+    ) {
       if (
         /\bFatal Functional Bug\b/i.test(body) ||
         /\bShallow Verification\b/i.test(body) ||

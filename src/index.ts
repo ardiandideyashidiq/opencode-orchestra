@@ -184,7 +184,9 @@ export default Plugin.define({
               : {}),
           };
 
-          registerCoordinatorSession(sessionID, "boost");
+          if (parsed.task) {
+            registerCoordinatorSession(sessionID, "boost");
+          }
           await ctx.session.prompt({
             ...prompt,
             sessionID,
@@ -306,6 +308,9 @@ export default Plugin.define({
               : {}),
           };
 
+          if (parsed.task) {
+            registerCoordinatorSession(sessionID, "swarm");
+          }
           await ctx.session.prompt({
             ...prompt,
             sessionID,
@@ -662,7 +667,7 @@ export default Plugin.define({
             input.afterSeq ?? 0,
             input.channel,
           );
-          if (posts.length > 0) {
+          if (posts.length > 0 && !input.channel) {
             const latestSeq = Math.max(...posts.map((p) => p.seq));
             const effectiveWorkerId =
               input.workerId ??

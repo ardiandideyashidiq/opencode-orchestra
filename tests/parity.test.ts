@@ -515,4 +515,12 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
     expect(wait.hasUnreadPeerActivity).toBe(true);
     expect(wait.unreadForWorker.map((p) => p.seq)).toEqual([1, 2]);
   });
+
+  test("hasReportUnresolvedGaps avoids false positives on negated None parentheticals", () => {
+    expect(
+      hasReportUnresolvedGaps(
+        "## 3. Verification Record\n- **Deep Verification:** bun test\n- **Shallow Verification:** None.\n\n## 4. Known Issues\n- None (no Fatal Functional Bug or Critical issues found).",
+      ),
+    ).toBe(false);
+  });
 });
