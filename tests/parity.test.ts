@@ -17,6 +17,8 @@ import { runBoostPipeline, type BoostSessionClient } from "../src/pipeline.js";
 import {
   applyContextHook,
   applyIdleParkGuardHook,
+  clearCoordinatorOnIdle,
+  isCoordinatorSession,
   registerCoordinatorSession,
   registerReadOnlySession,
   registerSwarmWorkerSession,
@@ -438,6 +440,51 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
     };
     await applyContextHook(afterEvent);
     expect(afterEvent.system).toHaveLength(0);
+  });
+
+  test("coordinatorSessions auto-expires by maxInjections, TTL, and experimental.idle", async () => {
+    const baseTime = 1_000_000;
+
+    // 1. Bounded by maxInjections
+    registerCoordinatorSession("coord-max", "boost", {
+      maxInjections: 2,
+      now: baseTime,
+    });
+    const ev1 = { sessionID: "coord-max", system: [] as Array<{ type: string; text?: string }>, tools: {} };
+    const ev2 = { sessionID: "coord-max", system: [] as Array<{ type: string; text?: string }>, tools: {} };
+    const ev3 = { sessionID: "coord-max", system: [] as Array<{ type: string; text?: string }>, tools: {} };
+    await applyContextHook(ev1, undefined, baseTime + 100);
+    await applyContextHook(ev2, undefined, baseTime + 200);
+    await applyContextHook(ev3, undefined, baseTime + 300);
+    expect(ev1.system).toHaveLength(1);
+    expect(ev2.system).toHaveLength(1);
+    expect(ev3.system).toHaveLength(0);
+    expect(isCoordinatorSession("coord-max", baseTime + 300)).toBe(false);
+
+    // 2. Bounded by TTL
+    registerCoordinatorSession("coord-ttl", "teamwork", {
+      ttlMs: 5_000,
+      now: baseTime,
+    });
+    expect(isCoordinatorSession("coord-ttl", baseTime + 1_000)).toBe(true);
+    const evExpired = { sessionID: "coord-ttl", system: [] as Array<{ type: string; text?: string }>, tools: {} };
+    await applyContextHook(evExpired, undefined, baseTime + 5_000);
+    expect(evExpired.system).toHaveLength(0);
+    expect(isCoordinatorSession("coord-ttl", baseTime + 5_000)).toBe(false);
+
+    // 3. Cleared on experimental.idle for boost/swarm, preserved for active teamwork
+    registerCoordinatorSession("coord-boost-idle", "boost", { now: baseTime });
+    registerCoordinatorSession("coord-swarm-idle", "swarm", { now: baseTime });
+    registerCoordinatorSession("coord-tw-idle", "teamwork", { ttlMs: 5_000, now: baseTime });
+    expect(clearCoordinatorOnIdle("coord-boost-idle", baseTime + 100)).toBe(true);
+    expect(clearCoordinatorOnIdle("coord-swarm-idle", baseTime + 100)).toBe(true);
+    expect(clearCoordinatorOnIdle("coord-tw-idle", baseTime + 100)).toBe(false);
+    expect(isCoordinatorSession("coord-boost-idle", baseTime + 100)).toBe(false);
+    expect(isCoordinatorSession("coord-swarm-idle", baseTime + 100)).toBe(false);
+    expect(isCoordinatorSession("coord-tw-idle", baseTime + 100)).toBe(true);
+    // Teamwork is cleared on idle once TTL expires
+    expect(clearCoordinatorOnIdle("coord-tw-idle", baseTime + 5_000)).toBe(true);
+    expect(isCoordinatorSession("coord-tw-idle", baseTime + 5_000)).toBe(false);
   });
 
   test("runBoostPipeline stops improvement rounds early when report has no unresolved gaps", async () => {

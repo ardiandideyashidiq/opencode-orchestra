@@ -24,6 +24,7 @@ import {
 import {
   applyContextHook,
   applyIdleParkGuardHook,
+  clearCoordinatorOnIdle,
   getSwarmWorkerSession,
   markSwarmWorkerRead,
   registerCoordinatorSession,
@@ -776,6 +777,7 @@ export default Plugin.define({
         await applyContextHook(event, ctx.storage);
       });
       await ctx.session.hook("experimental.idle", async (event) => {
+        clearCoordinatorOnIdle(event.sessionID);
         await applyIdleParkGuardHook(event, ctx.storage, ctx.session);
       });
     }

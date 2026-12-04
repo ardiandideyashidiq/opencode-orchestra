@@ -24,25 +24,95 @@ export interface SwarmWorkerMeta {
 
 export type CoordinatorRole = "boost" | "teamwork" | "swarm";
 
+export interface CoordinatorSessionMeta {
+  role: CoordinatorRole;
+  registeredAt: number;
+  injections: number;
+  maxInjections: number;
+  ttlMs: number;
+}
+
+export interface RegisterCoordinatorOptions {
+  maxInjections?: number;
+  ttlMs?: number;
+  now?: number;
+}
+
 const MAX_PARK_GUARD_WAKES = 2;
+const DEFAULT_COORDINATOR_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_COORDINATOR_MAX_INJECTIONS: Record<CoordinatorRole, number> = {
+  boost: 4,
+  swarm: 4,
+  teamwork: 8,
+};
 
 const readOnlySessions = new Set<string>();
 const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
-const coordinatorSessions = new Map<string, CoordinatorRole>();
+const coordinatorSessions = new Map<string, CoordinatorSessionMeta>();
+
+function isCoordinatorExpired(
+  meta: CoordinatorSessionMeta,
+  now: number,
+): boolean {
+  return (
+    now - meta.registeredAt >= meta.ttlMs ||
+    meta.injections >= meta.maxInjections
+  );
+}
 
 export function registerCoordinatorSession(
   sessionID: string,
   role: CoordinatorRole,
+  options?: RegisterCoordinatorOptions,
 ): void {
-  coordinatorSessions.set(sessionID, role);
+  coordinatorSessions.set(sessionID, {
+    role,
+    registeredAt: options?.now ?? Date.now(),
+    injections: 0,
+    maxInjections:
+      options?.maxInjections ?? DEFAULT_COORDINATOR_MAX_INJECTIONS[role],
+    ttlMs: options?.ttlMs ?? DEFAULT_COORDINATOR_TTL_MS,
+  });
 }
 
 export function unregisterCoordinatorSession(sessionID: string): void {
   coordinatorSessions.delete(sessionID);
 }
 
-export function isCoordinatorSession(sessionID: string): boolean {
-  return coordinatorSessions.has(sessionID);
+export function isCoordinatorSession(
+  sessionID: string,
+  now = Date.now(),
+): boolean {
+  const meta = coordinatorSessions.get(sessionID);
+  if (!meta) return false;
+  if (isCoordinatorExpired(meta, now)) {
+    coordinatorSessions.delete(sessionID);
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Clears coordinator session state on `experimental.idle`:
+ * - Immediately clears `boost` and `swarm` (single-turn dispatch; if idle without
+ *   calling the tool, the slash command was abandoned).
+ * - Preserves `teamwork` across idle turns (scoping Q&A) until TTL/maxInjections.
+ */
+export function clearCoordinatorOnIdle(
+  sessionID: string,
+  now = Date.now(),
+): boolean {
+  const meta = coordinatorSessions.get(sessionID);
+  if (!meta) return false;
+  if (
+    meta.role === "boost" ||
+    meta.role === "swarm" ||
+    isCoordinatorExpired(meta, now)
+  ) {
+    coordinatorSessions.delete(sessionID);
+    return true;
+  }
+  return false;
 }
 
 export function registerReadOnlySession(sessionID: string): void {
@@ -109,6 +179,7 @@ export interface ContextHookEventLike {
 export async function applyContextHook(
   event: ContextHookEventLike,
   storage?: PluginStorage,
+  now = Date.now(),
 ): Promise<void> {
   if (readOnlySessions.has(event.sessionID)) {
     for (const toolName of READ_ONLY_STRIPPED_TOOLS) {
@@ -118,12 +189,20 @@ export async function applyContextHook(
     }
   }
 
-  const coordinatorRole = coordinatorSessions.get(event.sessionID);
-  if (coordinatorRole) {
-    event.system.push({
-      type: "text",
-      text: `[Orchestrator Role Reminder (${coordinatorRole})] You are the Orchestrator. Delegate implementation/investigation to the \`${coordinatorRole}\` tool rather than performing edits or deep exploration directly, then synthesize and spot-check the final result.`,
-    });
+  const coordinatorMeta = coordinatorSessions.get(event.sessionID);
+  if (coordinatorMeta) {
+    if (isCoordinatorExpired(coordinatorMeta, now)) {
+      coordinatorSessions.delete(event.sessionID);
+    } else {
+      coordinatorMeta.injections += 1;
+      event.system.push({
+        type: "text",
+        text: `[Orchestrator Role Reminder (${coordinatorMeta.role})] You are the Orchestrator. Delegate implementation/investigation to the \`${coordinatorMeta.role}\` tool rather than performing edits or deep exploration directly, then synthesize and spot-check the final result.`,
+      });
+      if (coordinatorMeta.injections >= coordinatorMeta.maxInjections) {
+        coordinatorSessions.delete(event.sessionID);
+      }
+    }
   }
 
   const swarmMeta = swarmWorkerSessions.get(event.sessionID);
