@@ -141,7 +141,7 @@ export function hasReportUnresolvedGaps(report: string): boolean {
 
   // Remaining Questions & Gaps section (used by --investigate mode)
   const remainingGapsMatch = report.match(
-    /##\s*(?:\d+\.\s*)?Remaining Questions(?:\s*(?:&|and)\s*Gaps)?([\s\S]*?)(?=\n##\s|$)/i,
+    /#{2,3}\s*(?:\*{0,2})(?:\d+\.\s*)?Remaining Questions(?:\s*(?:&|and)\s*Gaps)?(?:\*{0,2})([\s\S]*?)(?=\n##\s|$)/i,
   );
   if (remainingGapsMatch) {
     const body = (remainingGapsMatch[1] ?? "").trim();

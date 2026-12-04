@@ -581,6 +581,16 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
     ).toBe(true);
     expect(
       hasReportUnresolvedGaps(
+        "## Findings\nAll good\n\n### Remaining Questions & Gaps\n- Verify edge case",
+      ),
+    ).toBe(true);
+    expect(
+      hasReportUnresolvedGaps(
+        "## Findings\nAll good\n\n## **Remaining Questions & Gaps**\n- Check fallback path",
+      ),
+    ).toBe(true);
+    expect(
+      hasReportUnresolvedGaps(
         "## Findings\nAll good\n\n## Remaining Questions & Gaps\nNone.",
       ),
     ).toBe(false);
