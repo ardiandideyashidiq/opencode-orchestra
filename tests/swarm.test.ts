@@ -112,6 +112,9 @@ describe("runSwarmPipeline", () => {
           return [{ type: "assistant", content: [{ type: "text", text: "Stage 2 Critique Report" }] }];
         }
         if (input.sessionID === "pipe-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Stage 2 Sentinel Report" }] }];
+        }
+        if (input.sessionID === "pipe-5") {
           return [{ type: "assistant", content: [{ type: "text", text: "Final Pipeline Synthesis" }] }];
         }
         return [{ type: "assistant", content: [{ type: "text", text: `Worker output ${input.sessionID}` }] }];
@@ -135,7 +138,8 @@ describe("runSwarmPipeline", () => {
     expect(res.report).toBe("Final Pipeline Synthesis");
     expect(res.blackboard).toContain("Stage 2 (Critique / Verification)");
     expect(titles).toContain("Swarm Pipeline Critique");
-    expect(res.childSessionIDs).toHaveLength(4);
+    expect(titles).toContain("Swarm Pipeline Sentinel");
+    expect(res.childSessionIDs).toHaveLength(5);
   });
 
   test("survives partial worker failure and records it on the blackboard", async () => {
@@ -379,12 +383,12 @@ describe("runSwarmPipeline", () => {
         return {};
       },
       async wait(input) {
-        if (input.sessionID === "deg-3") {
+        if (input.sessionID === "deg-3" || input.sessionID === "deg-4") {
           throw new Error("critique worker crashed");
         }
       },
       async context(input) {
-        if (input.sessionID === "deg-4") {
+        if (input.sessionID === "deg-5") {
           return [{ type: "assistant", content: [{ type: "text", text: "Degraded Pipeline Synthesis" }] }];
         }
         return [{ type: "assistant", content: [{ type: "text", text: `OK ${input.sessionID}` }] }];
@@ -414,7 +418,8 @@ describe("runSwarmPipeline", () => {
     });
 
     expect(res.report).toBe("Degraded Pipeline Synthesis");
-    expect(res.blackboard).toContain("Failed (continuing to Synthesizer): critique worker crashed");
+    expect(res.blackboard).toContain("Failed (continuing to Synthesizer):");
+    expect(res.blackboard).toContain("critique worker crashed");
     expect(res.blackboard).toContain("_(shared workspace fallback)_");
     expect(removed).toHaveLength(1);
   });

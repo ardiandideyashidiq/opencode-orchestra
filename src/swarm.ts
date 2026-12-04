@@ -4,6 +4,10 @@ import {
   type PluginStorage,
 } from "./board.js";
 import {
+  extractConversationContext,
+  mergeAdditionalContext,
+} from "./context.js";
+import {
   heuristicClassifySwarm,
   parseSwarmClassifierDecision,
   parseSwarmSlices,
@@ -32,6 +36,7 @@ export interface SwarmWorktreeClient {
 export interface SwarmPipelineOptions {
   sessionID: string;
   task: string;
+  additionalContext?: string;
   mode?: SwarmMode;
   workers?: number;
   useWorktree?: boolean;
@@ -79,16 +84,23 @@ export function buildSwarmClassifyPrompt(task: string): string {
   ].join("\n");
 }
 
+function renderSwarmContextBlock(additionalContext?: string): string {
+  const trimmed = additionalContext?.trim();
+  if (!trimmed) return "";
+  return `\n\n<additional_context>\n${trimmed}\n</additional_context>`;
+}
+
 export function buildSwarmSlicePlannerPrompt(
   task: string,
   workerCount: number,
+  additionalContext?: string,
 ): string {
   return [
     `Partition the following objective into exactly ${workerCount} distinct, non-overlapping focus slices for parallel Swarm Workers.`,
     "Each slice should cover a clear aspect (e.g., subsystem, perspective, risk area, or verification angle).",
     `Output ONLY a numbered list of ${workerCount} concise one-line slice descriptions.`,
     "",
-    `<objective>\n${task}\n</objective>`,
+    `<objective>\n${task}\n</objective>${renderSwarmContextBlock(additionalContext)}`,
   ].join("\n");
 }
 
@@ -98,9 +110,10 @@ export function buildSwarmWorkerPrompt(
   slice: string,
   stageLabel: string,
   boardId?: string,
+  additionalContext?: string,
 ): string {
   const boardSection = boardId
-    ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_read\` and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_read\` at the start or mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`).`
+    ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
     : "";
 
   return `You are **Swarm Worker (${workerId})** in stage **${stageLabel}**.
@@ -108,7 +121,7 @@ A Synthesizer agent will later review all workers' contributions and consolidate
 
 <objective>
 ${task}
-</objective>
+</objective>${renderSwarmContextBlock(additionalContext)}
 
 <assigned_slice>
 ${slice}
@@ -127,13 +140,14 @@ export function buildSwarmCritiqueWorkerPrompt(
   task: string,
   blackboard: string,
   stage1Outputs: string,
+  additionalContext?: string,
 ): string {
   return `You are the **Swarm Verification & Critique Worker** (Stage 2 of Pipeline Conductor).
 Review the Stage 1 Swarm Blackboard and worker outputs below.
 
 <objective>
 ${task}
-</objective>
+</objective>${renderSwarmContextBlock(additionalContext)}
 
 <swarm_blackboard>
 ${blackboard}
@@ -152,12 +166,40 @@ ${stage1Outputs}
    - **Missing Coverage / Risks**`;
 }
 
+export function buildSwarmSentinelPrompt(
+  task: string,
+  blackboard: string,
+  stage1Outputs: string,
+  additionalContext?: string,
+): string {
+  return `You are the **Swarm Sentinel & Gap Auditor** (Stage 2 of Pipeline Conductor).
+Audit the Stage 1 worker outputs for silent omissions, unverified claims, and integration risks across slices.
+
+<objective>
+${task}
+</objective>${renderSwarmContextBlock(additionalContext)}
+
+<swarm_blackboard>
+${blackboard}
+</swarm_blackboard>
+
+<stage1_outputs>
+${stage1Outputs}
+</stage1_outputs>
+
+## Rules
+1. Check whether every requirement in <objective> is covered across the union of slices.
+2. Flag any unverified claim, failed worker coverage gap, or cross-slice conflict.
+3. Provide a concise **Sentinel Audit** (Coverage Gaps, Risk Flags, Required Synthesizer Callouts).`;
+}
+
 export function buildSwarmSynthesizerPrompt(
   task: string,
   mode: ResolvedSwarmMode,
   blackboard: string,
   workerOutputs: string,
   critiqueReport?: string,
+  additionalContext?: string,
 ): string {
   const critiqueSection = critiqueReport
     ? `\n\n<stage2_critique>\n${critiqueReport}\n</stage2_critique>`
@@ -168,7 +210,7 @@ Consolidate all parallel workers' contributions into a single authoritative fina
 
 <objective>
 ${task}
-</objective>
+</objective>${renderSwarmContextBlock(additionalContext)}
 
 <swarm_blackboard>
 ${blackboard}
@@ -238,11 +280,12 @@ async function planSwarmSlices(
   sessionID: string,
   task: string,
   workerCount: number,
+  additionalContext?: string,
 ): Promise<string[]> {
   try {
     const res = await sessionClient.generate({
       sessionID,
-      prompt: buildSwarmSlicePlannerPrompt(task, workerCount),
+      prompt: buildSwarmSlicePlannerPrompt(task, workerCount, additionalContext),
     });
     return parseSwarmSlices(res.text, workerCount, task);
   } catch {
@@ -257,6 +300,7 @@ export async function runSwarmPipeline(
   const {
     sessionID,
     task,
+    additionalContext,
     mode: requestedMode = "auto",
     workers = 3,
     useWorktree = false,
@@ -273,6 +317,14 @@ export async function runSwarmPipeline(
   const boardId = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   throwIfAborted(signal, "Swarm pipeline");
+  const parentContext = additionalContext?.trim()
+    ? undefined
+    : await extractConversationContext(sessionClient, sessionID);
+  const effectiveContext = mergeAdditionalContext(
+    additionalContext,
+    parentContext,
+  );
+
   await onProgress?.("Swarm Phase 1: Selecting orchestration mode & partitioning slices...");
   const mode = await resolveSwarmMode(
     sessionClient,
@@ -282,7 +334,13 @@ export async function runSwarmPipeline(
   );
   throwIfAborted(signal, "Swarm pipeline");
 
-  const slices = await planSwarmSlices(sessionClient, sessionID, task, workerCount);
+  const slices = await planSwarmSlices(
+    sessionClient,
+    sessionID,
+    task,
+    workerCount,
+    effectiveContext,
+  );
   throwIfAborted(signal, "Swarm pipeline");
 
   if (storage) {
@@ -354,6 +412,7 @@ export async function runSwarmPipeline(
             slice,
             mode === "pipeline" ? "Stage 1 (Generate/Explore)" : "Parallel Fan-Out",
             storage ? boardId : undefined,
+            effectiveContext,
           ),
           modelOverride,
           signal,
@@ -412,26 +471,72 @@ export async function runSwarmPipeline(
     if (mode === "pipeline") {
       const stage1Blackboard = renderSwarmBlackboard(task, mode, records);
       await onProgress?.(
-        "Swarm Stage 2 (Pipeline Conductor): Running Verification & Critique worker...",
+        "Swarm Stage 2 (Pipeline Conductor): Running Verification & Critique + Sentinel Audit in parallel...",
       );
-      try {
-        const critiqueRes = await runIsolatedWorker(
+      const [critiqueSettled, sentinelSettled] = await Promise.allSettled([
+        runIsolatedWorker(
           sessionClient,
           sessionID,
           "Swarm Pipeline Critique",
-          buildSwarmCritiqueWorkerPrompt(task, stage1Blackboard, workerOutputsText),
+          buildSwarmCritiqueWorkerPrompt(
+            task,
+            stage1Blackboard,
+            workerOutputsText,
+            effectiveContext,
+          ),
           modelOverride,
           signal,
-        );
-        childSessionIDs.push(critiqueRes.sessionID);
-        critiqueReport = critiqueRes.text;
-        stage2Status = `Completed (session ${critiqueRes.sessionID})`;
-      } catch (err) {
-        if (signal?.aborted) {
-          throw err;
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        stage2Status = `Failed (continuing to Synthesizer): ${msg}`;
+        ),
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          "Swarm Pipeline Sentinel",
+          buildSwarmSentinelPrompt(
+            task,
+            stage1Blackboard,
+            workerOutputsText,
+            effectiveContext,
+          ),
+          modelOverride,
+          signal,
+        ),
+      ]);
+      if (signal?.aborted) {
+        throw new Error("Swarm pipeline aborted.");
+      }
+
+      const stage2Parts: string[] = [];
+      const stage2Labels: string[] = [];
+
+      if (critiqueSettled.status === "fulfilled") {
+        childSessionIDs.push(critiqueSettled.value.sessionID);
+        stage2Parts.push(`## Verification & Critique\n${critiqueSettled.value.text}`);
+        stage2Labels.push(`Critique (${critiqueSettled.value.sessionID})`);
+      } else {
+        const msg =
+          critiqueSettled.reason instanceof Error
+            ? critiqueSettled.reason.message
+            : String(critiqueSettled.reason);
+        stage2Labels.push(`Critique failed: ${msg}`);
+      }
+
+      if (sentinelSettled.status === "fulfilled") {
+        childSessionIDs.push(sentinelSettled.value.sessionID);
+        stage2Parts.push(`## Sentinel & Gap Audit\n${sentinelSettled.value.text}`);
+        stage2Labels.push(`Sentinel (${sentinelSettled.value.sessionID})`);
+      } else {
+        const msg =
+          sentinelSettled.reason instanceof Error
+            ? sentinelSettled.reason.message
+            : String(sentinelSettled.reason);
+        stage2Labels.push(`Sentinel failed: ${msg}`);
+      }
+
+      if (stage2Parts.length > 0) {
+        critiqueReport = stage2Parts.join("\n\n");
+        stage2Status = `Completed: ${stage2Labels.join(", ")}`;
+      } else {
+        stage2Status = `Failed (continuing to Synthesizer): ${stage2Labels.join("; ")}`;
       }
     }
 
@@ -475,6 +580,7 @@ export async function runSwarmPipeline(
         finalBlackboard,
         workerOutputsText + boardLogSection,
         critiqueReport,
+        effectiveContext,
       ),
       modelOverride,
       signal,

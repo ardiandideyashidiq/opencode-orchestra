@@ -1,5 +1,10 @@
 import { Plugin } from "@opencode/plugin";
-import { postToBoard, readBoard } from "./board.js";
+import {
+  checkPeerWait,
+  getBoardHead,
+  postToBoard,
+  readBoard,
+} from "./board.js";
 import {
   parseBoostArgs,
   parseModelRef,
@@ -60,7 +65,9 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
   const teamworkDefaultMode: TeamworkMode =
     cfg.teamworkDefaultMode === "swe" ||
     cfg.teamworkDefaultMode === "review" ||
-    cfg.teamworkDefaultMode === "colosseum"
+    cfg.teamworkDefaultMode === "colosseum" ||
+    cfg.teamworkDefaultMode === "discover" ||
+    cfg.teamworkDefaultMode === "audit"
       ? cfg.teamworkDefaultMode
       : "auto";
   const swarmDefaultMode: SwarmMode =
@@ -104,7 +111,11 @@ function formatTeamworkOutput(result: TeamworkPipelineResult): string {
       ? "SWE Light"
       : result.mode === "review"
         ? "Review Track"
-        : "Colosseum";
+        : result.mode === "discover"
+          ? "Duo Discovery"
+          : result.mode === "audit"
+            ? "Forensic & Victory Audit"
+            : "Colosseum";
   return [
     `# Teamwork (${trackLabel}) — ${result.gateVerdict}`,
     "",
@@ -152,18 +163,8 @@ export default Plugin.define({
           "Run multi-agent deep reasoning (Layer 0 + adversarial improvement + orchestrator verification) using the active model.",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseBoostArgs(prompt.text ?? "");
-          if (!parsed.task) {
-            await ctx.session.prompt({
-              ...prompt,
-              sessionID,
-              text: "The user ran `/boost` without a task. Briefly show them the usage: `/boost [--coder | --investigate] [--rounds=N] [--model=provider/model] <task>`.",
-              delivery,
-            });
-            return;
-          }
-
-          const toolArgs = {
-            task: parsed.task,
+          const baseArgs = {
+            ...(parsed.task ? { task: parsed.task } : {}),
             mode: parsed.mode === "auto" ? pluginCfg.defaultMode : parsed.mode,
             rounds: parsed.rounds ?? pluginCfg.improvementRounds,
             ...(formatModelSpec(parsed.modelOverride ?? pluginCfg.modelOverride)
@@ -178,13 +179,29 @@ export default Plugin.define({
           await ctx.session.prompt({
             ...prompt,
             sessionID,
-            text: [
-              "You are the **Boost Orchestrator**.",
-              "Immediately invoke the `boost` tool with the exact JSON arguments below (do not solve the task manually first), then present the verified result clearly to the user:",
-              "```json",
-              JSON.stringify(toolArgs, null, 2),
-              "```",
-            ].join("\n"),
+            text: parsed.task
+              ? [
+                  "You are the **Boost Orchestrator**.",
+                  "Immediately invoke the `boost` tool (do not solve the task manually first) using the base arguments below:",
+                  "```json",
+                  JSON.stringify(baseArgs, null, 2),
+                  "```",
+                  "",
+                  "### Rules for `task` and `additionalContext`",
+                  "- Keep `task` **verbatim** as provided above (do not rephrase or inject your own solution).",
+                  "- **First turn**: omit `additionalContext`.",
+                  "- **Follow-up turn**: include `additionalContext` summarizing only the relevant facts, decisions, file paths, or constraints from earlier turns that the worker needs to understand `task` (do not include your own proposed solution).",
+                  "- Present the verified result clearly to the user after the tool completes.",
+                ].join("\n")
+              : [
+                  "You are the **Boost Orchestrator**.",
+                  "The user invoked `/boost` without an inline task.",
+                  "- If earlier turns in this conversation contain a clear pending task or request, immediately invoke the `boost` tool with `task` capturing that request verbatim, `additionalContext` summarizing the relevant prior-turn context, and the base options below.",
+                  "- Otherwise, briefly show the usage: `/boost [--coder | --investigate] [--rounds=N] [--model=provider/model] <task>`.",
+                  "```json",
+                  JSON.stringify(baseArgs, null, 2),
+                  "```",
+                ].join("\n"),
             delivery,
           });
         },
@@ -196,18 +213,8 @@ export default Plugin.define({
           "Run role-based Teamwork multi-agent orchestration (SWE Light: Implementer + Reviewer/Critic + QA; Review Track; or Colosseum + Judge).",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseTeamworkArgs(prompt.text ?? "");
-          if (!parsed.task) {
-            await ctx.session.prompt({
-              ...prompt,
-              sessionID,
-              text: "The user ran `/teamwork` without a task. Briefly show them the usage: `/teamwork [--swe | --review | --colosseum] [--qa-rounds=N] [--workers=N] [--no-interview] [--model=provider/model] <task>`.",
-              delivery,
-            });
-            return;
-          }
-
-          const toolArgs = {
-            task: parsed.task,
+          const baseArgs = {
+            ...(parsed.task ? { task: parsed.task } : {}),
             mode:
               parsed.mode === "auto"
                 ? pluginCfg.teamworkDefaultMode
@@ -223,23 +230,42 @@ export default Plugin.define({
               : {}),
           };
 
+          if (!parsed.task) {
+            await ctx.session.prompt({
+              ...prompt,
+              sessionID,
+              text: [
+                "You are the **Teamwork Orchestrator**.",
+                "The user invoked `/teamwork` without an inline task.",
+                "- If earlier turns in this conversation contain a clear pending task, invoke the `teamwork` tool with `task` verbatim, `additionalContext` summarizing relevant prior-turn context, and the base options below.",
+                "- Otherwise, briefly show the usage: `/teamwork [--swe | --review | --audit | --discover | --colosseum] [--qa-rounds=N] [--workers=N] [--no-interview] [--model=provider/model] <task>`.",
+                "```json",
+                JSON.stringify(baseArgs, null, 2),
+                "```",
+              ].join("\n"),
+              delivery,
+            });
+            return;
+          }
+
           await ctx.session.prompt({
             ...prompt,
             sessionID,
             text: parsed.skipInterview
               ? [
                   "You are the **Teamwork Orchestrator**.",
-                  "Immediately invoke the `teamwork` tool with the exact JSON arguments below (do not solve the task manually first), then present the verified result clearly to the user:",
+                  "Immediately invoke the `teamwork` tool (do not solve the task manually first) using the base arguments below:",
                   "```json",
-                  JSON.stringify(toolArgs, null, 2),
+                  JSON.stringify(baseArgs, null, 2),
                   "```",
+                  "Keep `task` verbatim. On follow-up turns, include `additionalContext` summarizing relevant prior-turn context (without injecting your own solution). Then present the verified result clearly to the user.",
                 ].join("\n")
               : [
                   "You are the **Teamwork Orchestrator**.",
                   "Before dispatching workers, conduct a brief upfront **scoping interview** (2–4 concise multiple-choice/clarifying questions about scope, constraints, and acceptance criteria) using the `question` tool (unless the task is already 100% unambiguous).",
-                  "Once the user answers, immediately invoke the `teamwork` tool with the JSON arguments below plus `scopingContext` summarizing their answers, then present the verified result clearly:",
+                  "Once the user answers, immediately invoke the `teamwork` tool with the base arguments below plus `scopingContext` (their answers) and, on follow-up turns, `additionalContext` summarizing relevant prior-turn context. Keep `task` verbatim:",
                   "```json",
-                  JSON.stringify(toolArgs, null, 2),
+                  JSON.stringify(baseArgs, null, 2),
                   "```",
                 ].join("\n"),
             delivery,
@@ -253,18 +279,8 @@ export default Plugin.define({
           "Run parallel Swarm multi-agent orchestration (Swarm Orchestrator fan-out or Pipeline Conductor multi-stage + Blackboard + Synthesizer).",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseSwarmArgs(prompt.text ?? "");
-          if (!parsed.task) {
-            await ctx.session.prompt({
-              ...prompt,
-              sessionID,
-              text: "The user ran `/swarm` without a task. Briefly show them the usage: `/swarm [--fanout | --pipeline] [--workers=N] [--worktree] [--model=provider/model] <task>`.",
-              delivery,
-            });
-            return;
-          }
-
-          const toolArgs = {
-            task: parsed.task,
+          const baseArgs = {
+            ...(parsed.task ? { task: parsed.task } : {}),
             mode:
               parsed.mode === "auto"
                 ? pluginCfg.swarmDefaultMode
@@ -283,13 +299,24 @@ export default Plugin.define({
           await ctx.session.prompt({
             ...prompt,
             sessionID,
-            text: [
-              "You are the **Swarm Orchestrator**.",
-              "Immediately invoke the `swarm` tool with the exact JSON arguments below (do not solve the task manually first), then present the verified result clearly to the user:",
-              "```json",
-              JSON.stringify(toolArgs, null, 2),
-              "```",
-            ].join("\n"),
+            text: parsed.task
+              ? [
+                  "You are the **Swarm Orchestrator**.",
+                  "Immediately invoke the `swarm` tool (do not solve the task manually first) using the base arguments below:",
+                  "```json",
+                  JSON.stringify(baseArgs, null, 2),
+                  "```",
+                  "Keep `task` verbatim. On follow-up turns, include `additionalContext` summarizing relevant prior-turn context (without injecting your own solution). Then present the verified result clearly to the user.",
+                ].join("\n")
+              : [
+                  "You are the **Swarm Orchestrator**.",
+                  "The user invoked `/swarm` without an inline task.",
+                  "- If earlier turns in this conversation contain a clear pending task, invoke the `swarm` tool with `task` verbatim, `additionalContext` summarizing relevant prior-turn context, and the base options below.",
+                  "- Otherwise, briefly show the usage: `/swarm [--fanout | --pipeline] [--workers=N] [--worktree] [--model=provider/model] <task>`.",
+                  "```json",
+                  JSON.stringify(baseArgs, null, 2),
+                  "```",
+                ].join("\n"),
             delivery,
           });
         },
@@ -306,7 +333,17 @@ export default Plugin.define({
           properties: {
             task: {
               type: "string",
-              description: "The complex coding, debugging, refactoring, or investigation task.",
+              description: "The complex coding, debugging, refactoring, or investigation task (verbatim).",
+            },
+            additionalContext: {
+              type: "string",
+              description:
+                "Optional relevant context from earlier turns or prior progress (omit on first turn; do not inject your own solution).",
+            },
+            continueSessionID: {
+              type: "string",
+              description:
+                "Optional existing worker session ID to continue instead of spawning a fresh Layer 0 session.",
             },
             mode: {
               type: "string",
@@ -330,6 +367,8 @@ export default Plugin.define({
         execute: async (rawInput, context) => {
           const input = rawInput as {
             task: string;
+            additionalContext?: string;
+            continueSessionID?: string;
             mode?: BoostMode;
             rounds?: number;
             model?: string;
@@ -338,6 +377,8 @@ export default Plugin.define({
           const result = await runBoostPipeline(ctx.session, {
             sessionID: context.sessionID,
             task: input.task,
+            additionalContext: input.additionalContext,
+            continueSessionID: input.continueSessionID,
             mode: input.mode ?? pluginCfg.defaultMode,
             improvementRounds: input.rounds ?? pluginCfg.improvementRounds,
             maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
@@ -364,12 +405,18 @@ export default Plugin.define({
           properties: {
             task: {
               type: "string",
-              description: "The engineering, review, or architecture comparison task.",
+              description: "The engineering, review, audit, discovery, or architecture comparison task (verbatim).",
+            },
+            additionalContext: {
+              type: "string",
+              description:
+                "Optional relevant context from earlier conversation turns.",
             },
             mode: {
               type: "string",
-              enum: ["auto", "swe", "review", "colosseum"],
-              description: "Teamwork track: auto (default), swe, review, or colosseum.",
+              enum: ["auto", "swe", "review", "audit", "discover", "colosseum"],
+              description:
+                "Teamwork track: auto (default), swe, review, audit, discover, or colosseum.",
             },
             qaRounds: {
               type: "integer",
@@ -398,6 +445,7 @@ export default Plugin.define({
         execute: async (rawInput, context) => {
           const input = rawInput as {
             task: string;
+            additionalContext?: string;
             mode?: TeamworkMode;
             qaRounds?: number;
             workers?: number;
@@ -408,6 +456,7 @@ export default Plugin.define({
           const result = await runTeamworkPipeline(ctx.session, {
             sessionID: context.sessionID,
             task: input.task,
+            additionalContext: input.additionalContext,
             mode: input.mode ?? pluginCfg.teamworkDefaultMode,
             maxQaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
             workers: input.workers ?? pluginCfg.teamworkWorkers,
@@ -436,7 +485,12 @@ export default Plugin.define({
           properties: {
             task: {
               type: "string",
-              description: "The task to partition and execute across parallel Swarm Workers.",
+              description: "The task to partition and execute across parallel Swarm Workers (verbatim).",
+            },
+            additionalContext: {
+              type: "string",
+              description:
+                "Optional relevant context from earlier conversation turns.",
             },
             mode: {
               type: "string",
@@ -464,6 +518,7 @@ export default Plugin.define({
         execute: async (rawInput, context) => {
           const input = rawInput as {
             task: string;
+            additionalContext?: string;
             mode?: SwarmMode;
             workers?: number;
             useWorktree?: boolean;
@@ -473,6 +528,7 @@ export default Plugin.define({
           const result = await runSwarmPipeline(ctx.session, {
             sessionID: context.sessionID,
             task: input.task,
+            additionalContext: input.additionalContext,
             mode: input.mode ?? pluginCfg.swarmDefaultMode,
             workers: input.workers ?? pluginCfg.swarmWorkers,
             useWorktree: input.useWorktree ?? false,
@@ -577,6 +633,83 @@ export default Plugin.define({
                   `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
               )
               .join("\n"),
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_board_head",
+        description:
+          "Lightweight check of the Swarm message board head (latest sequence number, post count, and active authors).",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "The Swarm board identifier provided in your prompt.",
+            },
+          },
+          required: ["boardId"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as { boardId: string };
+          const head = await getBoardHead(ctx.storage, input.boardId);
+          return {
+            content: JSON.stringify(head),
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_wait_check",
+        description:
+          "Check for unread peer messages addressed to your workerId or 'all' before finishing or parking.",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "The Swarm board identifier provided in your prompt.",
+            },
+            workerId: {
+              type: "string",
+              description: "Your worker ID (e.g. worker-1).",
+            },
+            afterSeq: {
+              type: "integer",
+              minimum: 0,
+              description: "Last sequence number you have already read (default 0).",
+            },
+          },
+          required: ["boardId", "workerId"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as {
+            boardId: string;
+            workerId: string;
+            afterSeq?: number;
+          };
+          const status = await checkPeerWait(
+            ctx.storage,
+            input.boardId,
+            input.workerId,
+            input.afterSeq ?? 0,
+          );
+          if (!status.hasUnreadPeerActivity) {
+            return {
+              content: `No unread peer messages for ${input.workerId} (latestSeq=${status.latestSeq}). Safe to finalize.`,
+            };
+          }
+          const formatted = status.unreadForWorker
+            .map(
+              (p) =>
+                `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+            )
+            .join("\n");
+          return {
+            content: `Unread peer messages for ${input.workerId} (latestSeq=${status.latestSeq}):\n${formatted}`,
           };
         },
       });

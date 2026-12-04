@@ -1,0 +1,219 @@
+import { describe, expect, test } from "bun:test";
+import {
+  checkPeerWait,
+  getBoardHead,
+  postToBoard,
+  type PluginStorage,
+} from "../src/board.js";
+import {
+  extractConversationContext,
+  hasReportUnresolvedGaps,
+  mergeAdditionalContext,
+} from "../src/context.js";
+import { parseTeamworkArgs } from "../src/parser.js";
+import { runBoostPipeline, type BoostSessionClient } from "../src/pipeline.js";
+import { runTeamworkPipeline } from "../src/teamwork.js";
+
+function createMemoryStorage(): PluginStorage {
+  const map = new Map<string, unknown>();
+  return {
+    async get(key) {
+      return map.get(key);
+    },
+    async set(key, value) {
+      map.set(key, value);
+    },
+    async remove(key) {
+      map.delete(key);
+    },
+  };
+}
+
+describe("Conversation Context & Parity Helpers (src/context.ts)", () => {
+  test("extractConversationContext captures prior turns and omits current trailing user trigger", async () => {
+    const client = {
+      async context() {
+        return [
+          { type: "user", content: [{ type: "text", text: "Where is the agy binary?" }] },
+          { type: "assistant", content: [{ type: "text", text: "It is at /home/rd/.local/bin/agy" }] },
+          { type: "user", content: [{ type: "text", text: "/boost compare it with our plugin" }] },
+        ];
+      },
+    };
+
+    const summary = await extractConversationContext(client, "parent-1");
+    expect(summary).toContain("Where is the agy binary?");
+    expect(summary).toContain("/home/rd/.local/bin/agy");
+    expect(summary).not.toContain("/boost compare it with our plugin");
+  });
+
+  test("mergeAdditionalContext prefers explicit or merges cleanly", () => {
+    expect(mergeAdditionalContext("Explicit ctx", undefined)).toBe("Explicit ctx");
+    expect(mergeAdditionalContext(undefined, "Parent ctx")).toBe("Parent ctx");
+    expect(mergeAdditionalContext("Explicit", "Parent")).toContain("Prior Conversation Excerpt");
+  });
+
+  test("hasReportUnresolvedGaps flags Fatal Functional Bug in Known Issues", () => {
+    const withFatal = "## 4. Known Issues\n- `Fatal Functional Bug` — crashes on empty input\n## 5. Untested Edge Cases";
+    const clean = "## 4. Known Issues\nNone\n## 5. Untested Edge Cases";
+    expect(hasReportUnresolvedGaps(withFatal)).toBe(true);
+    expect(hasReportUnresolvedGaps(clean)).toBe(false);
+  });
+});
+
+describe("Boost Parity: Context Awareness & Verbatim Task on Retry", () => {
+  test("forwards parent conversation context and keeps <original_task> verbatim on retry", async () => {
+    let counter = 0;
+    const prompts: string[] = [];
+
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `b-${counter}` };
+      },
+      async prompt(input) {
+        prompts.push(input.text);
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "parent-ctx") {
+          return [
+            { type: "user", content: [{ type: "text", text: "Target binary is /usr/local/bin/agy" }] },
+            { type: "assistant", content: [{ type: "text", text: "Noted." }] },
+            { type: "user", content: [{ type: "text", text: "/boost fix the parser" }] },
+          ];
+        }
+        if (input.sessionID === "b-2") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: FAIL\nMissing null check" }] }];
+        }
+        if (input.sessionID === "b-4") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nAll good" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "Report OK" }] }];
+      },
+      async generate() {
+        return { text: "coder" };
+      },
+    };
+
+    const res = await runBoostPipeline(fakeClient, {
+      sessionID: "parent-ctx",
+      task: "Fix the parser",
+      mode: "coder",
+      improvementRounds: 0,
+      maxExtraVerificationRounds: 1,
+    });
+
+    expect(res.verificationVerdict).toBe("PASS");
+    // L0 prompt received prior parent conversation context
+    expect(prompts[0]).toContain("<additional_context>");
+    expect(prompts[0]).toContain("/usr/local/bin/agy");
+    // Retry fix prompt kept <original_task> strictly verbatim and placed feedback in <orchestrator_feedback>
+    const fixPrompt = prompts[2]!;
+    expect(fixPrompt).toContain("<original_task>\nFix the parser\n</original_task>");
+    expect(fixPrompt).toContain("<orchestrator_feedback>\nVERDICT: FAIL\nMissing null check\n</orchestrator_feedback>");
+  });
+});
+
+describe("Teamwork Parity: Discover & Audit Tracks", () => {
+  test("parses --discover and --audit flags", () => {
+    expect(parseTeamworkArgs("--discover explore auth").mode).toBe("discover");
+    expect(parseTeamworkArgs("--audit verify spec").mode).toBe("audit");
+  });
+
+  test("runs discover track (Explorer + Empirical Challenger -> Knowledge Curator)", async () => {
+    let counter = 0;
+    const titles: string[] = [];
+    const fakeClient: BoostSessionClient = {
+      async create(input) {
+        counter++;
+        titles.push(input.title ?? "");
+        return { id: `disc-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "disc-3") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Curated Knowledge Brief" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: `Output ${input.sessionID}` }] }];
+      },
+      async generate() {
+        return { text: "discover" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-disc",
+      task: "Explore caching behavior",
+      mode: "discover",
+      additionalContext: "Focus on Redis TTL",
+    });
+
+    expect(res.mode).toBe("discover");
+    expect(res.report).toBe("Curated Knowledge Brief");
+    expect(titles).toEqual([
+      "Teamwork Explorer",
+      "Teamwork Empirical Challenger",
+      "Teamwork Knowledge Curator",
+    ]);
+  });
+
+  test("runs audit track (Forensic Auditor + Victory Auditor -> Audit Synthesizer)", async () => {
+    let counter = 0;
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `aud-${counter}` };
+      },
+      async prompt() {
+        return {};
+      },
+      async wait() {},
+      async context(input) {
+        if (input.sessionID === "aud-1" || input.sessionID === "aud-2") {
+          return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nVerified" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: "Final Audit Report" }] }];
+      },
+      async generate() {
+        return { text: "audit" };
+      },
+    };
+
+    const res = await runTeamworkPipeline(fakeClient, {
+      sessionID: "parent-aud",
+      task: "Audit release claims",
+      mode: "audit",
+    });
+
+    expect(res.mode).toBe("audit");
+    expect(res.gateVerdict).toBe("PASS");
+    expect(res.report).toBe("Final Audit Report");
+  });
+});
+
+describe("Swarm Board Parity: getBoardHead & checkPeerWait", () => {
+  test("tracks board head and unread peer messages accurately", async () => {
+    const storage = createMemoryStorage();
+    await postToBoard(storage, "b1", { author: "coordinator", to: "all", message: "Start" });
+    await postToBoard(storage, "b1", { author: "worker-1", to: "worker-2", message: "Check auth.ts" });
+    await postToBoard(storage, "b1", { author: "worker-2", to: "worker-1", message: "Done" });
+
+    const head = await getBoardHead(storage, "b1");
+    expect(head.latestSeq).toBe(3);
+    expect(head.totalPosts).toBe(3);
+    expect(head.authors).toEqual(["coordinator", "worker-1", "worker-2"]);
+
+    const waitW2 = await checkPeerWait(storage, "b1", "worker-2", 1);
+    expect(waitW2.hasUnreadPeerActivity).toBe(true);
+    expect(waitW2.unreadForWorker).toHaveLength(1);
+    expect(waitW2.unreadForWorker[0]?.message).toBe("Check auth.ts");
+
+    const waitW2After = await checkPeerWait(storage, "b1", "worker-2", 3);
+    expect(waitW2After.hasUnreadPeerActivity).toBe(false);
+  });
+});

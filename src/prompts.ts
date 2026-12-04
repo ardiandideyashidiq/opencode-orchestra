@@ -1,6 +1,21 @@
 import type { ResolvedBoostMode } from "./parser.js";
 
-export function buildClassifyPrompt(task: string): string {
+function renderAdditionalContextBlock(additionalContext?: string): string {
+  const trimmed = additionalContext?.trim();
+  if (!trimmed) return "";
+  return `\n\n<additional_context>\n${trimmed}\n</additional_context>`;
+}
+
+function renderOrchestratorFeedbackBlock(feedback?: string): string {
+  const trimmed = feedback?.trim();
+  if (!trimmed) return "";
+  return `\n\n<orchestrator_feedback>\n${trimmed}\n</orchestrator_feedback>`;
+}
+
+export function buildClassifyPrompt(
+  task: string,
+  additionalContext?: string,
+): string {
   return [
     "Classify the following software engineering task into exactly one mode:",
     "- `investigate`: pure root-cause analysis, tracing, explaining behavior, or auditing WITHOUT modifying files.",
@@ -8,17 +23,20 @@ export function buildClassifyPrompt(task: string): string {
     "",
     "Reply with ONLY one word: `investigate` or `coder`.",
     "",
-    `<task>\n${task}\n</task>`,
+    `<task>\n${task}\n</task>${renderAdditionalContextBlock(additionalContext)}`,
   ].join("\n");
 }
 
-export function buildCoderWorkerL0Prompt(task: string): string {
+export function buildCoderWorkerL0Prompt(
+  task: string,
+  additionalContext?: string,
+): string {
   return `You are a Layer 0 coding worker in a multi-agent deep-reasoning pipeline.
 Implement a complete, working solution for the task below.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderAdditionalContextBlock(additionalContext)}
 
 ## Rules
 1. Explore the relevant files first; follow the project's existing conventions.
@@ -58,6 +76,8 @@ export function buildCoderImprovementPrompt(
   task: string,
   priorAttempt: string,
   round: number,
+  additionalContext?: string,
+  spotCheckFeedback?: string,
 ): string {
   return `You are Improvement Worker #${round} in a multi-agent deep-reasoning coding pipeline.
 A previous worker has already attempted this task. Its code changes are already present in your workspace, and its report is provided inside <prior_attempt>.
@@ -67,7 +87,7 @@ You are NOT a rubber stamp. A review that finds nothing and changes nothing is a
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderAdditionalContextBlock(additionalContext)}${renderOrchestratorFeedbackBlock(spotCheckFeedback)}
 
 <prior_attempt>
 ${priorAttempt}
@@ -95,13 +115,16 @@ Fix everything you found. Prefer a correct, clean, minimal diff; rewrite the pri
 Re-run every failing scenario you found plus the full test suite, and report using the same structured format (What I changed, Why, Verification Record, Known Issues, Untested Edge Cases & Next Step) plus a **Flaws Found & Fixed** section.`;
 }
 
-export function buildInvestigatorWorkerL0Prompt(task: string): string {
+export function buildInvestigatorWorkerL0Prompt(
+  task: string,
+  additionalContext?: string,
+): string {
   return `You are a Layer 0 investigator in a multi-agent deep-reasoning pipeline.
 Your job is to perform a thorough, evidence-backed technical investigation of the task below WITHOUT modifying source files.
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderAdditionalContextBlock(additionalContext)}
 
 ## Rules
 1. Do not modify repository source files.
@@ -121,6 +144,8 @@ export function buildInvestigatorImprovementPrompt(
   task: string,
   priorAttempt: string,
   round: number,
+  additionalContext?: string,
+  spotCheckFeedback?: string,
 ): string {
   return `You are Investigation Improvement Worker #${round} in a multi-agent deep-reasoning pipeline.
 A previous worker has already investigated this topic. Its findings are provided inside <prior_attempt>.
@@ -130,7 +155,7 @@ You are NOT a rubber stamp. A review that finds nothing and changes nothing is a
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderAdditionalContextBlock(additionalContext)}${renderOrchestratorFeedbackBlock(spotCheckFeedback)}
 
 <prior_attempt>
 ${priorAttempt}
@@ -162,12 +187,13 @@ export function buildOrchestratorVerifyPrompt(
   task: string,
   mode: ResolvedBoostMode,
   finalReport: string,
+  additionalContext?: string,
 ): string {
   return `You are the Boost Orchestrator performing an independent final spot-check (${mode} pipeline).
 
 <original_task>
 ${task}
-</original_task>
+</original_task>${renderAdditionalContextBlock(additionalContext)}
 
 <candidate_report>
 ${finalReport}

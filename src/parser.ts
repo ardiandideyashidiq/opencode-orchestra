@@ -226,8 +226,19 @@ export function parseVerificationDecision(output: string): {
   return { passed: false, reason: trimmed };
 }
 
-export type TeamworkMode = "auto" | "swe" | "review" | "colosseum";
-export type ResolvedTeamworkMode = "swe" | "review" | "colosseum";
+export type TeamworkMode =
+  | "auto"
+  | "swe"
+  | "review"
+  | "colosseum"
+  | "discover"
+  | "audit";
+export type ResolvedTeamworkMode =
+  | "swe"
+  | "review"
+  | "colosseum"
+  | "discover"
+  | "audit";
 
 export interface ParsedTeamworkArgs {
   mode: TeamworkMode;
@@ -258,9 +269,24 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
       mode = "colosseum";
       return true;
     }
+    if (tok === "--discover" || tok === "-d") {
+      mode = "discover";
+      return true;
+    }
+    if (tok === "--audit" || tok === "-a") {
+      mode = "audit";
+      return true;
+    }
     if (tok.startsWith("--mode=")) {
       const m = tok.slice("--mode=".length).toLowerCase();
-      if (m === "auto" || m === "swe" || m === "review" || m === "colosseum") {
+      if (
+        m === "auto" ||
+        m === "swe" ||
+        m === "review" ||
+        m === "colosseum" ||
+        m === "discover" ||
+        m === "audit"
+      ) {
         mode = m;
       }
       return true;
@@ -330,6 +356,8 @@ export function parseTeamworkClassifierDecision(
 ): ResolvedTeamworkMode {
   const normalized = output.trim().toLowerCase();
   if (normalized.includes("colosseum")) return "colosseum";
+  if (normalized.includes("discover")) return "discover";
+  if (normalized.includes("audit")) return "audit";
   if (normalized.includes("review")) return "review";
   if (normalized.includes("swe")) return "swe";
   return heuristicClassifyTeamwork(fallbackTask);

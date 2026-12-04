@@ -80,6 +80,64 @@ export async function postToBoard(
   }
 }
 
+export interface BoardHead {
+  boardId: string;
+  latestSeq: number;
+  totalPosts: number;
+  authors: string[];
+  lastUpdatedAt?: number;
+}
+
+export async function getBoardHead(
+  storage: PluginStorage,
+  boardId: string,
+): Promise<BoardHead> {
+  const posts = await readBoard(storage, boardId, 0);
+  const latestSeq =
+    posts.length > 0 ? Math.max(0, ...posts.map((p) => p.seq)) : 0;
+  const authors = Array.from(new Set(posts.map((p) => p.author)));
+  const lastUpdatedAt =
+    posts.length > 0 ? posts[posts.length - 1]?.timestamp : undefined;
+  return {
+    boardId,
+    latestSeq,
+    totalPosts: posts.length,
+    authors,
+    ...(lastUpdatedAt !== undefined ? { lastUpdatedAt } : {}),
+  };
+}
+
+export interface PeerWaitStatus {
+  boardId: string;
+  workerId: string;
+  latestSeq: number;
+  unreadForWorker: BoardPost[];
+  hasUnreadPeerActivity: boolean;
+}
+
+export async function checkPeerWait(
+  storage: PluginStorage,
+  boardId: string,
+  workerId: string,
+  afterSeq = 0,
+): Promise<PeerWaitStatus> {
+  const allNew = await readBoard(storage, boardId, afterSeq);
+  const latestSeq =
+    allNew.length > 0 ? Math.max(afterSeq, ...allNew.map((p) => p.seq)) : afterSeq;
+  const unreadForWorker = allNew.filter(
+    (p) =>
+      p.author !== workerId &&
+      (!p.to || p.to === "all" || p.to === workerId),
+  );
+  return {
+    boardId,
+    workerId,
+    latestSeq,
+    unreadForWorker,
+    hasUnreadPeerActivity: unreadForWorker.length > 0,
+  };
+}
+
 export async function saveTeamworkState(
   storage: PluginStorage,
   runId: string,

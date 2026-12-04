@@ -1,4 +1,9 @@
 import {
+  extractConversationContext,
+  hasReportUnresolvedGaps,
+  mergeAdditionalContext,
+} from "./context.js";
+import {
   extractAssistantText,
   heuristicClassifyTask,
   parseClassifierDecision,
@@ -35,6 +40,8 @@ export interface BoostSessionClient {
 export interface BoostPipelineOptions {
   sessionID: string;
   task: string;
+  additionalContext?: string;
+  continueSessionID?: string;
   mode?: BoostMode;
   improvementRounds?: number;
   maxExtraVerificationRounds?: number;
@@ -85,57 +92,62 @@ export async function runIsolatedWorker(
   modelOverride?: ModelRef,
   signal?: AbortSignal,
   location?: { directory: string },
+  continueSessionID?: string,
 ): Promise<{ sessionID: string; text: string }> {
   throwIfAborted(signal, title);
 
-  // Explicitly resolve and pass the parent session's active model so child sessions
-  // never fall back to OpenCode's global default model (which may differ or be unavailable).
-  const effectiveModel = await resolveEffectiveModel(
-    sessionClient,
-    parentID,
-    modelOverride,
-  );
+  let targetSessionID = continueSessionID;
+  if (!targetSessionID) {
+    // Explicitly resolve and pass the parent session's active model so child sessions
+    // never fall back to OpenCode's global default model (which may differ or be unavailable).
+    const effectiveModel = await resolveEffectiveModel(
+      sessionClient,
+      parentID,
+      modelOverride,
+    );
 
-  // OpenCode ignores `location` when `parentID` is set, so omit `parentID` when targeting a worktree.
-  const child = await sessionClient.create({
-    ...(location ? { location } : { parentID }),
-    title,
-    ...(effectiveModel ? { model: effectiveModel } : {}),
-  });
+    // OpenCode ignores `location` when `parentID` is set, so omit `parentID` when targeting a worktree.
+    const child = await sessionClient.create({
+      ...(location ? { location } : { parentID }),
+      title,
+      ...(effectiveModel ? { model: effectiveModel } : {}),
+    });
+    targetSessionID = child.id;
+  }
 
   await sessionClient.prompt({
-    sessionID: child.id,
+    sessionID: targetSessionID,
     text: promptText,
   });
 
   if (signal) {
     if (signal.aborted) {
-      await Promise.resolve(sessionClient.interrupt?.({ sessionID: child.id })).catch(() => {});
+      await Promise.resolve(sessionClient.interrupt?.({ sessionID: targetSessionID })).catch(() => {});
       throw new Error(`${title} aborted.`);
     }
 
     let onAbort: (() => void) | undefined;
     const abortPromise = new Promise<never>((_, reject) => {
       onAbort = () => {
-        void Promise.resolve(sessionClient.interrupt?.({ sessionID: child.id })).catch(() => {});
+        void Promise.resolve(sessionClient.interrupt?.({ sessionID: targetSessionID })).catch(() => {});
         reject(new Error(`${title} aborted.`));
       };
       signal.addEventListener("abort", onAbort, { once: true });
     });
 
     try {
-      await Promise.race([sessionClient.wait({ sessionID: child.id }), abortPromise]);
+      await Promise.race([sessionClient.wait({ sessionID: targetSessionID }), abortPromise]);
     } finally {
       if (onAbort) {
         signal.removeEventListener("abort", onAbort);
       }
     }
   } else {
-    await sessionClient.wait({ sessionID: child.id });
+    await sessionClient.wait({ sessionID: targetSessionID });
   }
   throwIfAborted(signal, title);
 
-  const messages = await sessionClient.context({ sessionID: child.id });
+  const messages = await sessionClient.context({ sessionID: targetSessionID });
   const { text, error } = extractAssistantText(messages);
 
   if (error) {
@@ -145,7 +157,7 @@ export async function runIsolatedWorker(
     throw new Error(`Worker "${title}" completed without producing a text report.`);
   }
 
-  return { sessionID: child.id, text };
+  return { sessionID: targetSessionID, text };
 }
 
 async function resolveMode(
@@ -153,6 +165,7 @@ async function resolveMode(
   sessionID: string,
   task: string,
   requestedMode: BoostMode,
+  additionalContext?: string,
 ): Promise<ResolvedBoostMode> {
   if (requestedMode === "coder" || requestedMode === "investigate") {
     return requestedMode;
@@ -161,7 +174,7 @@ async function resolveMode(
   try {
     const res = await sessionClient.generate({
       sessionID,
-      prompt: buildClassifyPrompt(task),
+      prompt: buildClassifyPrompt(task, additionalContext),
     });
     return parseClassifierDecision(res.text, task);
   } catch {
@@ -176,6 +189,8 @@ export async function runBoostPipeline(
   const {
     sessionID,
     task,
+    additionalContext,
+    continueSessionID,
     mode: requestedMode = "auto",
     improvementRounds = 1,
     maxExtraVerificationRounds = 1,
@@ -187,8 +202,22 @@ export async function runBoostPipeline(
   const childSessionIDs: string[] = [];
 
   throwIfAborted(signal, "Boost pipeline");
+  const parentContext = additionalContext?.trim()
+    ? undefined
+    : await extractConversationContext(sessionClient, sessionID);
+  const effectiveContext = mergeAdditionalContext(
+    additionalContext,
+    parentContext,
+  );
+
   await onProgress?.("Phase 1/3: Formulating strategy & routing mode...");
-  const mode = await resolveMode(sessionClient, sessionID, task, requestedMode);
+  const mode = await resolveMode(
+    sessionClient,
+    sessionID,
+    task,
+    requestedMode,
+    effectiveContext,
+  );
   throwIfAborted(signal, "Boost pipeline");
 
   const labelPrefix = mode === "coder" ? "DeepCoder" : "DeepInvestigator";
@@ -197,8 +226,8 @@ export async function runBoostPipeline(
   await onProgress?.(`Phase 2/3 (${labelPrefix}): Running Layer 0 worker...`);
   const l0Prompt =
     mode === "coder"
-      ? buildCoderWorkerL0Prompt(task)
-      : buildInvestigatorWorkerL0Prompt(task);
+      ? buildCoderWorkerL0Prompt(task, effectiveContext)
+      : buildInvestigatorWorkerL0Prompt(task, effectiveContext);
 
   const l0Result = await runIsolatedWorker(
     sessionClient,
@@ -207,6 +236,8 @@ export async function runBoostPipeline(
     l0Prompt,
     modelOverride,
     signal,
+    undefined,
+    continueSessionID,
   );
   childSessionIDs.push(l0Result.sessionID);
 
@@ -222,8 +253,13 @@ export async function runBoostPipeline(
 
     const impPrompt =
       mode === "coder"
-        ? buildCoderImprovementPrompt(task, currentReport, round)
-        : buildInvestigatorImprovementPrompt(task, currentReport, round);
+        ? buildCoderImprovementPrompt(task, currentReport, round, effectiveContext)
+        : buildInvestigatorImprovementPrompt(
+            task,
+            currentReport,
+            round,
+            effectiveContext,
+          );
 
     const impResult = await runIsolatedWorker(
       sessionClient,
@@ -250,7 +286,7 @@ export async function runBoostPipeline(
       sessionClient,
       sessionID,
       `Boost Orchestrator Verify #${attempt + 1}`,
-      buildOrchestratorVerifyPrompt(task, mode, currentReport),
+      buildOrchestratorVerifyPrompt(task, mode, currentReport, effectiveContext),
       modelOverride,
       signal,
     );
@@ -259,7 +295,8 @@ export async function runBoostPipeline(
     const decision = parseVerificationDecision(verifyResult.text);
     verificationNote = decision.reason;
 
-    if (decision.passed) {
+    const reportFlagsFatal = hasReportUnresolvedGaps(currentReport);
+    if (decision.passed && !reportFlagsFatal) {
       verificationVerdict = "PASS";
       break;
     }
@@ -268,14 +305,28 @@ export async function runBoostPipeline(
     if (attempt < maxExtraVerificationRounds) {
       roundsExecuted++;
       const fixRound = roundsExecuted;
+      const feedbackReason = !decision.passed
+        ? decision.reason
+        : `${decision.reason}\n\nWorker report still lists a Fatal Functional Bug under Known Issues.`;
       await onProgress?.(
         `Phase 3/3 (${labelPrefix}): Spot-check found gaps; running targeted Improvement Worker #${fixRound}...`,
       );
-      const targetedTask = `${task}\n\n[Orchestrator Spot-Check Feedback]\n${decision.reason}`;
       const impPrompt =
         mode === "coder"
-          ? buildCoderImprovementPrompt(targetedTask, currentReport, fixRound)
-          : buildInvestigatorImprovementPrompt(targetedTask, currentReport, fixRound);
+          ? buildCoderImprovementPrompt(
+              task,
+              currentReport,
+              fixRound,
+              effectiveContext,
+              feedbackReason,
+            )
+          : buildInvestigatorImprovementPrompt(
+              task,
+              currentReport,
+              fixRound,
+              effectiveContext,
+              feedbackReason,
+            );
 
       const fixResult = await runIsolatedWorker(
         sessionClient,

@@ -334,8 +334,10 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
     expect([...tools.keys()].sort()).toEqual([
       "boost",
       "swarm",
+      "swarm_board_head",
       "swarm_board_post",
       "swarm_board_read",
+      "swarm_wait_check",
       "teamwork",
     ]);
 
@@ -398,11 +400,11 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       prompt: { text: "" },
       delivery: "steer",
     });
-    expect(prompted[prevCount].text).toContain("without a task");
+    expect(prompted[prevCount].text).toContain("without an inline task");
     expect(prompted[prevCount].text).toContain("/boost");
-    expect(prompted[prevCount + 1].text).toContain("without a task");
+    expect(prompted[prevCount + 1].text).toContain("without an inline task");
     expect(prompted[prevCount + 1].text).toContain("/teamwork");
-    expect(prompted[prevCount + 2].text).toContain("without a task");
+    expect(prompted[prevCount + 2].text).toContain("without an inline task");
     expect(prompted[prevCount + 2].text).toContain("/swarm");
   });
 });

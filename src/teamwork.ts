@@ -1,5 +1,9 @@
 import { saveTeamworkState, type PluginStorage } from "./board.js";
 import {
+  extractConversationContext,
+  mergeAdditionalContext,
+} from "./context.js";
+import {
   heuristicClassifyTeamwork,
   parseTeamworkClassifierDecision,
   parseVerificationDecision,
@@ -16,6 +20,7 @@ import {
 export interface TeamworkPipelineOptions {
   sessionID: string;
   task: string;
+  additionalContext?: string;
   mode?: TeamworkMode;
   maxQaRounds?: number;
   workers?: number;
@@ -40,10 +45,12 @@ export function buildTeamworkClassifyPrompt(task: string): string {
   return [
     "Classify the following software engineering task into exactly one Teamwork mode:",
     "- `swe`: implementing features, fixing bugs, refactoring, or modifying code with QA/review gates.",
-    "- `review`: pure code/document/architecture review or audit WITHOUT modifying source files.",
+    "- `review`: pure code/document/architecture review or critique WITHOUT modifying source files.",
+    "- `audit`: deep forensic & victory audit of a document, spec, or codebase claims WITHOUT modifying files.",
+    "- `discover`: open-ended exploration, hypothesis testing, and knowledge curation (duo discovery).",
     "- `colosseum`: comparing competing designs, approaches, or architectures with a Judge.",
     "",
-    "Reply with ONLY one word: `swe`, `review`, or `colosseum`.",
+    "Reply with ONLY one word: `swe`, `review`, `audit`, `discover`, or `colosseum`.",
     "",
     `<task>\n${task}\n</task>`,
   ].join("\n");
@@ -252,6 +259,75 @@ ${formatted}
 3. Provide a concrete, actionable implementation blueprint for the winning approach.`;
 }
 
+export function buildTeamworkDiscoveryWorkerPrompt(
+  task: string,
+  role: "explorer" | "empirical_challenger",
+): string {
+  const roleDesc =
+    role === "explorer"
+      ? "Deep exploration — map the problem space, code paths, and concrete hypotheses."
+      : "Empirical challenge — test hypotheses against real code/runtime evidence and surface counter-examples.";
+
+  return `You are a Teamwork agent with role: **${role}** (Duo Discovery Track).
+- **${role}**: ${roleDesc}
+
+<original_task>
+${task}
+</original_task>
+
+## Rules
+1. Do NOT modify repository source files.
+2. Ground every hypothesis and counter-example in exact files, line numbers, symbols, or command outputs.
+3. End with **Confirmed Findings**, **Refuted Assumptions**, and **Open Questions**.`;
+}
+
+export function buildTeamworkKnowledgeCuratorPrompt(
+  task: string,
+  explorerReport: string,
+  challengerReport: string,
+): string {
+  return `You are the Teamwork **Knowledge Curator** (Duo Discovery Track).
+Consolidate the Explorer and Empirical Challenger findings into a clear, evidence-backed knowledge brief.
+
+<original_task>
+${task}
+</original_task>
+
+<explorer_report>
+${explorerReport}
+</explorer_report>
+
+<empirical_challenger_report>
+${challengerReport}
+</empirical_challenger_report>
+
+## Instructions
+1. Reconcile hypotheses against empirical challenges; keep only evidence-backed conclusions.
+2. Present a structured brief: **Verified Facts**, **Refuted Hypotheses**, **Key Trade-offs**, and **Recommended Next Steps**.`;
+}
+
+export function buildTeamworkAuditWorkerPrompt(
+  task: string,
+  role: "forensic_auditor" | "victory_auditor",
+): string {
+  const roleDesc =
+    role === "forensic_auditor"
+      ? "Forensic audit — verify every factual claim, dependency, and code/document citation line by line."
+      : "Victory audit — verify whether success criteria, edge cases, and acceptance gates are genuinely met without shortcuts.";
+
+  return `You are a Teamwork agent with role: **${role}** (Forensic & Victory Audit Track).
+- **${role}**: ${roleDesc}
+
+<original_task>
+${task}
+</original_task>
+
+## Rules
+1. Do NOT modify repository source files.
+2. Start your response with \`VERDICT: PASS\` or \`VERDICT: FAIL\`.
+3. Follow with concrete, line-cited findings organized by severity (Critical, Major, Minor).`;
+}
+
 async function resolveTeamworkMode(
   sessionClient: BoostSessionClient,
   sessionID: string,
@@ -261,7 +337,9 @@ async function resolveTeamworkMode(
   if (
     requestedMode === "swe" ||
     requestedMode === "review" ||
-    requestedMode === "colosseum"
+    requestedMode === "colosseum" ||
+    requestedMode === "discover" ||
+    requestedMode === "audit"
   ) {
     return requestedMode;
   }
@@ -284,6 +362,7 @@ export async function runTeamworkPipeline(
   const {
     sessionID,
     task: rawTask,
+    additionalContext,
     mode: requestedMode = "auto",
     maxQaRounds = 1,
     workers = 2,
@@ -294,9 +373,25 @@ export async function runTeamworkPipeline(
     signal,
   } = options;
 
-  const task = scopingContext?.trim()
-    ? `${rawTask}\n\n<scoping_context>\n${scopingContext.trim()}\n</scoping_context>`
-    : rawTask;
+  const parentContext = additionalContext?.trim()
+    ? undefined
+    : await extractConversationContext(sessionClient, sessionID);
+  const effectiveContext = mergeAdditionalContext(
+    additionalContext,
+    parentContext,
+  );
+
+  const contextBlocks: string[] = [];
+  if (effectiveContext) {
+    contextBlocks.push(`<additional_context>\n${effectiveContext}\n</additional_context>`);
+  }
+  if (scopingContext?.trim()) {
+    contextBlocks.push(`<scoping_context>\n${scopingContext.trim()}\n</scoping_context>`);
+  }
+  const task =
+    contextBlocks.length > 0
+      ? `${rawTask}\n\n${contextBlocks.join("\n\n")}`
+      : rawTask;
   const runId = `tw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   const persist = async (
@@ -334,6 +429,128 @@ export async function runTeamworkPipeline(
   await persist(mode, "running", [{ name: "track_selected", status: "done" }]);
 
   try {
+    if (mode === "discover") {
+      await onProgress?.(
+        "Teamwork Duo Discovery: Dispatching Explorer & Empirical Challenger in parallel...",
+      );
+      const [explorerRes, challengerRes] = await Promise.all([
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          "Teamwork Explorer",
+          buildTeamworkDiscoveryWorkerPrompt(task, "explorer"),
+          modelOverride,
+          signal,
+        ),
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          "Teamwork Empirical Challenger",
+          buildTeamworkDiscoveryWorkerPrompt(task, "empirical_challenger"),
+          modelOverride,
+          signal,
+        ),
+      ]);
+      childSessionIDs.push(explorerRes.sessionID, challengerRes.sessionID);
+
+      await onProgress?.(
+        "Teamwork Duo Discovery: Knowledge Curator synthesizing findings...",
+      );
+      const curatorRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Knowledge Curator",
+        buildTeamworkKnowledgeCuratorPrompt(
+          task,
+          explorerRes.text,
+          challengerRes.text,
+        ),
+        modelOverride,
+        signal,
+      );
+      childSessionIDs.push(curatorRes.sessionID);
+
+      await persist(mode, "completed", [
+        { name: "duo_discovery", status: "done" },
+        { name: "knowledge_curation", status: "done" },
+      ]);
+
+      return {
+        runId,
+        mode,
+        qaRoundsExecuted: 0,
+        childSessionIDs,
+        report: curatorRes.text,
+        gateVerdict: "N/A",
+        gateSummary:
+          "Duo Discovery completed with parallel Explorer + Empirical Challenger + Knowledge Curator.",
+      };
+    }
+
+    if (mode === "audit") {
+      await onProgress?.(
+        "Teamwork Audit Track: Dispatching Forensic Auditor & Victory Auditor in parallel...",
+      );
+      const [forensicRes, victoryRes] = await Promise.all([
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          "Teamwork Forensic Auditor",
+          buildTeamworkAuditWorkerPrompt(task, "forensic_auditor"),
+          modelOverride,
+          signal,
+        ),
+        runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          "Teamwork Victory Auditor",
+          buildTeamworkAuditWorkerPrompt(task, "victory_auditor"),
+          modelOverride,
+          signal,
+        ),
+      ]);
+      childSessionIDs.push(forensicRes.sessionID, victoryRes.sessionID);
+
+      const forensicDecision = parseVerificationDecision(forensicRes.text);
+      const victoryDecision = parseVerificationDecision(victoryRes.text);
+      const auditVerdict: "PASS" | "FAIL" =
+        forensicDecision.passed && victoryDecision.passed ? "PASS" : "FAIL";
+
+      await onProgress?.(
+        "Teamwork Audit Track: Synthesizing audit report...",
+      );
+      const synthRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Audit Synthesizer",
+        buildTeamworkSynthesizerPrompt(task, forensicRes.text, victoryRes.text),
+        modelOverride,
+        signal,
+      );
+      childSessionIDs.push(synthRes.sessionID);
+
+      await persist(mode, auditVerdict === "PASS" ? "completed" : "failed", [
+        { name: "forensic_and_victory_audit", status: "done" },
+        { name: "synthesis", status: "done" },
+      ]);
+
+      return {
+        runId,
+        mode,
+        qaRoundsExecuted: 0,
+        childSessionIDs,
+        report: synthRes.text,
+        gateVerdict: auditVerdict,
+        gateSummary: [
+          `### Forensic Auditor (${forensicDecision.passed ? "PASS" : "FAIL"})`,
+          forensicDecision.reason,
+          "",
+          `### Victory Auditor (${victoryDecision.passed ? "PASS" : "FAIL"})`,
+          victoryDecision.reason,
+        ].join("\n"),
+      };
+    }
+
     if (mode === "review") {
       await onProgress?.(
         "Teamwork Review Track: Dispatching parallel Reviewer & Critic...",
