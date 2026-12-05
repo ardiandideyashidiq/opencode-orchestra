@@ -18,24 +18,29 @@ Plugin OpenCode (`/boost`, `/teamwork`, `/swarm` slash commands + `boost`, `team
 
 ## Instalasi di OpenCode
 
-Tambahkan direktori plugin ini ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
+Pasang langsung dari GitHub tanpa clone manual (OpenCode yang mengambil repositorinya; script `prepare` akan membangun `dist/` saat instalasi):
+
+```sh
+opencode plugin add github:ardiandideyashidiq/opencode-orchestra#main
+```
+
+Atau tambahkan ke `opencode.jsonc` proyek / `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["github:ardiandideyashidiq/opencode-orchestra#main"]
+}
+```
+
+Dengan opsi konfigurasi:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "/path/to/opencode-orchestra"
-  ]
-}
-```
-
-Atau dengan opsi konfigurasi:
-
-```jsonc
-{
-  "plugins": [
     {
-      "package": "/path/to/opencode-orchestra",
+      "package": "github:ardiandideyashidiq/opencode-orchestra#main",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -45,6 +50,10 @@ Atau dengan opsi konfigurasi:
   ]
 }
 ```
+
+Gunakan `#main` agar `opencode plugin update` bisa menarik commit terbaru. Untuk versi tetap, ganti dengan tag rilis atau hash commit lengkap. Cek status dengan `opencode plugin list` / `opencode plugin check`.
+
+Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build`, dan arahkan config ke `"package": "./"` seperti di `opencode.jsonc` repo ini.
 
 ## Penggunaan
 

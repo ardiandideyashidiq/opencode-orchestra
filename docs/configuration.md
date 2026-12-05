@@ -2,25 +2,29 @@
 
 ## 1. Instalasi di `opencode.jsonc`
 
-Tambahkan path direktori plugin ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
+Pasang langsung dari GitHub tanpa clone manual—OpenCode yang mengambil repositorinya, dan script `prepare` akan membangun `dist/` saat instalasi:
+
+```sh
+opencode plugin add github:ardiandideyashidiq/opencode-orchestra#main
+```
+
+Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "/path/to/opencode-orchestra"
-  ]
+  "plugins": ["github:ardiandideyashidiq/opencode-orchestra#main"]
 }
 ```
 
-Atau dengan opsi konfigurasi lengkap:
+Dengan opsi konfigurasi lengkap:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "/path/to/opencode-orchestra",
+      "package": "github:ardiandideyashidiq/opencode-orchestra#main",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -36,6 +40,8 @@ Atau dengan opsi konfigurasi lengkap:
   ]
 }
 ```
+
+Gunakan `#main` agar `opencode plugin update` bisa menarik commit terbaru; ganti dengan tag rilis atau hash commit lengkap untuk versi tetap. Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build` dan pakai `"package": "./"` seperti `opencode.jsonc` di repo ini. Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
 ### Tabel Opsi Plugin
 
