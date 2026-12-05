@@ -2,10 +2,10 @@
 
 ## 1. Instalasi di `opencode.jsonc`
 
-Pasang dari npm tanpa clone manual:
+Pasang rilis `opencode-orchestra@1.0.0` dari npm tanpa clone manual:
 
 ```sh
-opencode plugin add opencode-orchestra@latest
+opencode plugin add opencode-orchestra@1.0.0
 ```
 
 Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
@@ -13,7 +13,7 @@ Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/openc
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-orchestra@latest"]
+  "plugins": ["opencode-orchestra@1.0.0"]
 }
 ```
 
@@ -24,7 +24,7 @@ Dengan opsi konfigurasi lengkap:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "opencode-orchestra@latest",
+      "package": "opencode-orchestra@1.0.0",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -41,7 +41,7 @@ Dengan opsi konfigurasi lengkap:
 }
 ```
 
-`@latest` mengikuti rilis terbaru lewat `opencode plugin update`; gunakan versi tetap (mis. `@1.0.0`) untuk mem-pin. Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build` dan tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm). Cek status dengan `opencode plugin list` / `opencode plugin check`.
+`opencode-orchestra@1.0.0` mem-pin ke rilis npm saat ini (versi sesuai `package.json`); gunakan `@latest` untuk mengikuti rilis terbaru lewat `opencode plugin update`. Catatan pengembangan (bukan instalasi pengguna): clone repo, jalankan `bun install && bun run build`, lalu tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm). Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
 ### Tabel Opsi Plugin
 
@@ -95,4 +95,5 @@ Agen OpenCode juga dapat memanggil langsung tool berikut:
 - `swarm({ task, mode?, workers?, useWorktree?, model? })`
 - `swarm_board_post({ boardId, author, to?, channel?, message })`
 - `swarm_board_read({ boardId, afterSeq?, channel?, workerId? })`
+- `swarm_board_head({ boardId })`
 - `swarm_wait_check({ boardId, workerId, afterSeq? })`
