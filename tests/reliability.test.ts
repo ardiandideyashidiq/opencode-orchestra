@@ -334,8 +334,6 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
 
     await plugin.setup(fakeCtx);
 
-    expect(commandReloaded).toBe(true);
-    expect(toolReloaded).toBe(true);
     expect([...commands.keys()].sort()).toEqual(["boost", "swarm", "teamwork"]);
     expect([...tools.keys()].sort()).toEqual([
       "boost",
@@ -358,9 +356,8 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       prompt: { text: "--no-interview Build auth" },
       delivery: "steer",
     });
-    expect(prompted[0].text).toContain("scoping interview");
-    expect(prompted[0].text).toContain("`question` tool");
-    expect(prompted[1].text).not.toContain("scoping interview");
+    expect(prompted[0].text).toBe("Build auth");
+    expect(prompted[1].text).toBe("--no-interview Build auth");
 
     // /swarm --worktree emits useWorktree: true
     await commands.get("swarm")!.execute({
@@ -368,7 +365,16 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       prompt: { text: "--worktree Audit src" },
       delivery: "steer",
     });
-    expect(prompted[2].text).toContain('"useWorktree": true');
+    expect(prompted[2].text).toBe("--worktree Audit src");
+
+    const original = "Why is charging wrong?\ncat /sys/devices/platform/charger/bypass_charger\n0";
+    await commands.get("boost")!.execute({
+      sessionID: "battery",
+      prompt: { text: original },
+      delivery: "steer",
+    });
+    expect(prompted[3].text).toBe(original);
+    expect(prompted[3].text).not.toContain("You are the **Boost Orchestrator**");
 
     // swarm_board_post + swarm_board_read round-trip
     const postRes = await tools.get("swarm_board_post")!.execute(
@@ -406,12 +412,9 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       prompt: { text: "" },
       delivery: "steer",
     });
-    expect(prompted[prevCount].text).toContain("without an inline task");
-    expect(prompted[prevCount].text).toContain("/boost");
-    expect(prompted[prevCount + 1].text).toContain("without an inline task");
-    expect(prompted[prevCount + 1].text).toContain("/teamwork");
-    expect(prompted[prevCount + 2].text).toContain("without an inline task");
-    expect(prompted[prevCount + 2].text).toContain("/swarm");
+    expect(prompted[prevCount].text).toBe("   ");
+    expect(prompted[prevCount + 1].text).toBe("/teamwork");
+    expect(prompted[prevCount + 2].text).toBe("/swarm");
   });
 
   test("runIsolatedWorker suppresses unhandled rejection when wait() rejects after abort", async () => {

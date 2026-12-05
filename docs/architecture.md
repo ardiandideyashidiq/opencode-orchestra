@@ -16,7 +16,7 @@ Cocok untuk masalah **sulit/rumit** (bug konkurensi, optimasi algoritma, investi
 
 Cocok untuk tugas **multi-peran** atau proyek dengan beberapa tahap dan gerbang audit:
 
-- **Scoping Interview (`question` tool)**: Secara default, Orchestrator menanyakan 2–4 pertanyaan klarifikasi singkat lewat tool bawaan `question` sebelum mengirim worker (dapat dilewati dengan `--no-interview` atau prefix `[skip-interview]`).
+- **Orchestra Verification**: After the head pipeline finishes, `verifyReportAutomatically` runs its own subagent checks. Only a `STATUS: PASS` answer reaches the user. Blocked runs report the blocker.
 - **Milestone Persistence (`ctx.storage`)**: Status milestone dan gate disimpan ke `teamwork:run:<runId>`.
 - **Sibling Lifecycle**: Semua track paralel menggunakan `Promise.allSettled` agar tidak ada *worker* saudara yang *orphaned* saat salah satu gagal.
 - **`swe`**: Implementer → parallel Gate Reviewer + Critic → ronde QA/perbaikan dengan *cumulative open-issues ledger*.

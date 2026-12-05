@@ -26,6 +26,7 @@ export type CoordinatorRole = "boost" | "teamwork" | "swarm";
 
 export interface CoordinatorSessionMeta {
   role: CoordinatorRole;
+  directive?: string;
   registeredAt: number;
   injections: number;
   maxInjections: number;
@@ -33,6 +34,7 @@ export interface CoordinatorSessionMeta {
 }
 
 export interface RegisterCoordinatorOptions {
+  directive?: string;
   maxInjections?: number;
   ttlMs?: number;
   now?: number;
@@ -67,6 +69,7 @@ export function registerCoordinatorSession(
 ): void {
   coordinatorSessions.set(sessionID, {
     role,
+    directive: options?.directive,
     registeredAt: options?.now ?? Date.now(),
     injections: 0,
     maxInjections:
@@ -224,7 +227,7 @@ export async function applyContextHook(
       coordinatorMeta.injections += 1;
       event.system.push({
         type: "text",
-        text: `[Orchestrator Role Reminder (${coordinatorMeta.role})] You are the Orchestrator. Delegate implementation/investigation to the \`${coordinatorMeta.role}\` tool rather than performing edits or deep exploration directly, then synthesize and spot-check the final result.`,
+         text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] Delegate to the \`${coordinatorMeta.role}\` tool. Once dispatched, tell the user what is running and end this turn without waiting. When a completion arrives, distrust its claims and verify against primary evidence before reporting.`,
       });
       if (coordinatorMeta.injections >= coordinatorMeta.maxInjections) {
         coordinatorSessions.delete(event.sessionID);
