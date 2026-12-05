@@ -1,0 +1,545 @@
+import { saveTeamworkState } from "./board.js";
+import { extractConversationContext, mergeAdditionalContext, } from "./context.js";
+import { heuristicClassifyTeamwork, parseTeamworkClassifierDecision, parseVerificationDecision, } from "./parser.js";
+import { runIsolatedWorker, throwIfAborted, } from "./pipeline.js";
+export function buildTeamworkClassifyPrompt(task) {
+    return [
+        "Classify the following software engineering task into exactly one Teamwork mode:",
+        "- `swe`: implementing features, fixing bugs, refactoring, or modifying code with QA/review gates.",
+        "- `review`: pure code/document/architecture review or critique WITHOUT modifying source files.",
+        "- `audit`: deep forensic & victory audit of a document, spec, or codebase claims WITHOUT modifying files.",
+        "- `discover`: open-ended exploration, hypothesis testing, and knowledge curation (duo discovery).",
+        "- `colosseum`: comparing competing designs, approaches, or architectures with a Judge.",
+        "",
+        "Reply with ONLY one word: `swe`, `review`, `audit`, `discover`, or `colosseum`.",
+        "",
+        `<task>\n${task}\n</task>`,
+    ].join("\n");
+}
+function renderContextBlocks(contextBlocks) {
+    const trimmed = contextBlocks?.trim();
+    if (!trimmed)
+        return "";
+    return `\n\n${trimmed}`;
+}
+export function buildTeamworkImplementerPrompt(task, contextBlocks) {
+    return `You are a Teamwork agent with role: **implementer**.
+- **implementer**: Code modification — implement changes cleanly and verify correctness.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+## Rules
+1. Read <original_task> verbatim and explore the relevant files before editing.
+2. Implement the change following the repository's existing conventions.
+3. Run the actual build and test suite — never claim verification you did not execute.
+4. Do NOT weaken, skip, or delete existing tests to make your change pass.
+5. Report ONCE at the very end with an explicit Verification Record separating tested from untested claims.
+
+## Required Handoff Format
+- **Changes Made**: files touched and substance of each change
+- **Verification Record**: exact commands run + observed pass/fail output, plus unverified aspects
+- **Known Risks / Open Questions**: anything the Reviewer and Critic should inspect closely`;
+}
+export function buildTeamworkReviewerPrompt(task, implementerReport, contextBlocks) {
+    return `You are a Teamwork agent with role: **reviewer** (Gate Reviewer).
+- **reviewer**: Objective review — assess work quality, verify claims against the actual workspace, and issue a verdict.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+<implementer_handoff>
+${implementerReport}
+</implementer_handoff>
+
+## Rules
+1. Do NOT modify source files.
+2. Independently verify the workspace (inspect modified files, diffs, and test results).
+3. Check every requirement in <original_task>. Do NOT approve work that cheats, skips tests, or leaves fatal defects.
+4. Start your response with:
+   - \`VERDICT: PASS\` if all requirements are met and verified, OR
+   - \`VERDICT: FAIL\` if defects or unverified critical gaps remain.
+5. Follow the verdict with concrete, evidence-backed findings (file paths, symbols, commands).`;
+}
+export function buildTeamworkCriticPrompt(task, subjectReport, contextBlocks) {
+    return `You are a Teamwork agent with role: **critic**.
+- **critic**: Adversarial challenge — stress-test assumptions, find failure modes, edge cases, and propose counter-examples.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+<subject_report>
+${subjectReport}
+</subject_report>
+
+## Rules
+1. Do NOT modify source files.
+2. Treat <subject_report> as an unverified hypothesis. Probe boundary values, null/empty inputs, error paths, concurrency, and subtle regressions.
+3. Only report concrete, reproducible, or code-evidenced failure modes — cite exact files/lines or counter-examples.
+4. Start your response with:
+   - \`VERDICT: PASS\` if no material defects or counter-examples were found, OR
+   - \`VERDICT: FAIL\` if you found concrete defects that must be fixed.`;
+}
+export function buildTeamworkQaPrompt(task, implementerReport, reviewerReport, criticReport, round, contextBlocks, openIssuesLedger) {
+    const ledgerBlock = openIssuesLedger && openIssuesLedger.length > 0
+        ? `\n\n<cumulative_open_issues_ledger>\n${openIssuesLedger.join("\n")}\n</cumulative_open_issues_ledger>`
+        : "";
+    return `You are a Teamwork agent with role: **qa** (QA Fix Round #${round}).
+- **qa**: Quality assurance — fix defects only, no unrelated feature work.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}${ledgerBlock}
+
+<implementer_handoff>
+${implementerReport}
+</implementer_handoff>
+
+<reviewer_findings>
+${reviewerReport}
+</reviewer_findings>
+
+<critic_findings>
+${criticReport}
+</critic_findings>
+
+## Rules
+1. Fix every valid defect identified by the Reviewer, Critic, and cumulative open-issues ledger with minimal, clean diffs.
+2. Add or strengthen tests covering each defect you fixed.
+3. Run the full relevant test suite and report exact commands and results.
+4. Provide a concise QA Handoff summarizing defects fixed and Verification Record.`;
+}
+export function buildTeamworkReviewTrackPrompt(task, role, contextBlocks) {
+    const roleDesc = role === "reviewer"
+        ? "Objective review: assess completeness, correctness, clarity, and verify all claims against the codebase/document."
+        : "Adversarial challenge: stress-test assumptions, identify failure modes, security/robustness risks, and propose counter-examples.";
+    return `You are a Teamwork agent with role: **${role}** (Document / Codebase Review Track).
+- **${role}**: ${roleDesc}
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+## Rules
+1. Do NOT modify repository source files.
+2. Cite exact file paths, line numbers, symbols, and concrete evidence for every finding.
+3. Organize findings by severity (Critical, Major, Minor) and clearly separate facts from inferences.`;
+}
+export function buildTeamworkSynthesizerPrompt(task, reviewerReport, criticReport, contextBlocks) {
+    return `You are the Teamwork **Track Synthesizer** (Document / Codebase Review Variant).
+Aggregate the independent Reviewer and Critic reports into an authoritative Executive Summary + consolidated technical review.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+<reviewer_report>
+${reviewerReport}
+</reviewer_report>
+
+<critic_report>
+${criticReport}
+</critic_report>
+
+## Instructions
+1. Deduplicate overlapping findings and resolve any disagreements using evidence.
+2. Lead with a concise **Executive Summary** and overall assessment.
+3. Present prioritized, actionable findings (Critical -> Major -> Minor) with exact file/line citations.`;
+}
+export function buildTeamworkColosseumWorkerPrompt(task, contenderIndex, totalContenders, contextBlocks) {
+    const angleHints = [
+        "Favor simplicity, minimal diff, and idiomatic maintainability.",
+        "Favor robustness, extensibility, edge-case resilience, and performance.",
+        "Favor an unconventional or alternative architecture that avoids hidden coupling.",
+        "Favor strict type safety, testability, and zero-regression guarantees.",
+        "Favor operational clarity, observability, and clean failure recovery.",
+    ];
+    const angle = angleHints[(contenderIndex - 1) % angleHints.length];
+    return `You are **Contender #${contenderIndex} of ${totalContenders}** in a Teamwork Colosseum evaluation.
+Design and justify the strongest possible solution to the task below.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+## Design Lens
+${angle}
+
+## Rules
+1. Do NOT modify repository source files; inspect the workspace to ground your proposal in real code.
+2. Provide a concrete, implementable proposal with exact files/APIs, trade-offs, risks, and a verification plan.`;
+}
+export function buildTeamworkColosseumVerifierPrompt(task, proposals, contextBlocks) {
+    const formatted = proposals
+        .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
+        .join("\n\n");
+    return `You are the **Teamwork Colosseum Verifier** (independent empirical fact-checker).
+Verify the factual claims, referenced files/APIs, constraints, and feasibility of each contender's proposal before the Judge scores them.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+${formatted}
+
+## Rules
+1. Do NOT modify repository source files.
+2. For each contender, check whether cited files, symbols, and assumptions actually exist and hold true in the workspace.
+3. Flag any hallucinated APIs, hidden coupling, or unverified claims so the Judge can weight them accurately.`;
+}
+export function buildTeamworkJudgePrompt(task, proposals, contextBlocks, verifierReport) {
+    const formatted = proposals
+        .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
+        .join("\n\n");
+    const verifierBlock = verifierReport?.trim()
+        ? `\n\n<independent_verifier_report>\n${verifierReport.trim()}\n</independent_verifier_report>`
+        : "";
+    return `You are the **Teamwork Colosseum Judge**.
+Evaluate the competing proposals below against <original_task> and select the winning approach (or synthesize a superior hybrid).
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+${formatted}${verifierBlock}
+
+## Instructions
+1. Score each contender on: Correctness, Simplicity, Edge-Case Safety, and Fit with the existing codebase (incorporating the independent Verifier's findings).
+2. Declare a clear winner (or hybrid) and explain why the rejected trade-offs lost.
+3. Provide a concrete, actionable implementation blueprint for the winning approach.`;
+}
+export function buildTeamworkDiscoveryWorkerPrompt(task, role, contextBlocks) {
+    const roleDesc = role === "explorer"
+        ? "Deep exploration — map the problem space, code paths, and concrete hypotheses."
+        : "Empirical challenge — test hypotheses against real code/runtime evidence and surface counter-examples.";
+    return `You are a Teamwork agent with role: **${role}** (Duo Discovery Track).
+- **${role}**: ${roleDesc}
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+## Rules
+1. Do NOT modify repository source files.
+2. Ground every hypothesis and counter-example in exact files, line numbers, symbols, or command outputs.
+3. End with **Confirmed Findings**, **Refuted Assumptions**, and **Open Questions**.`;
+}
+export function buildTeamworkKnowledgeCuratorPrompt(task, explorerReport, challengerReport, contextBlocks) {
+    return `You are the Teamwork **Knowledge Curator** (Duo Discovery Track).
+Consolidate the Explorer and Empirical Challenger findings into a clear, evidence-backed knowledge brief.
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+<explorer_report>
+${explorerReport}
+</explorer_report>
+
+<empirical_challenger_report>
+${challengerReport}
+</empirical_challenger_report>
+
+## Instructions
+1. Reconcile hypotheses against empirical challenges; keep only evidence-backed conclusions.
+2. Present a structured brief: **Verified Facts**, **Refuted Hypotheses**, **Key Trade-offs**, and **Recommended Next Steps**.`;
+}
+export function buildTeamworkAuditWorkerPrompt(task, role, contextBlocks) {
+    const roleDesc = role === "forensic_auditor"
+        ? "Forensic audit — verify every factual claim, dependency, and code/document citation line by line."
+        : "Victory audit — verify whether success criteria, edge cases, and acceptance gates are genuinely met without shortcuts.";
+    return `You are a Teamwork agent with role: **${role}** (Forensic & Victory Audit Track).
+- **${role}**: ${roleDesc}
+
+<original_task>
+${task}
+</original_task>${renderContextBlocks(contextBlocks)}
+
+## Rules
+1. Do NOT modify repository source files.
+2. Start your response with \`VERDICT: PASS\` or \`VERDICT: FAIL\`.
+3. Follow with concrete, line-cited findings organized by severity (Critical, Major, Minor).`;
+}
+async function resolveTeamworkMode(sessionClient, sessionID, task, requestedMode) {
+    if (requestedMode === "swe" ||
+        requestedMode === "review" ||
+        requestedMode === "colosseum" ||
+        requestedMode === "discover" ||
+        requestedMode === "audit") {
+        return requestedMode;
+    }
+    try {
+        const res = await sessionClient.generate({
+            sessionID,
+            prompt: buildTeamworkClassifyPrompt(task),
+        });
+        return parseTeamworkClassifierDecision(res.text, task);
+    }
+    catch {
+        return heuristicClassifyTeamwork(task);
+    }
+}
+async function settleWorkerPair(first, second, childSessionIDs) {
+    const [r1, r2] = await Promise.allSettled([first, second]);
+    if (r1.status === "fulfilled")
+        childSessionIDs.push(r1.value.sessionID);
+    if (r2.status === "fulfilled")
+        childSessionIDs.push(r2.value.sessionID);
+    if (r1.status === "rejected")
+        throw r1.reason;
+    if (r2.status === "rejected")
+        throw r2.reason;
+    return [r1.value, r2.value];
+}
+export async function runTeamworkPipeline(sessionClient, options) {
+    const { sessionID, task: rawTask, additionalContext, mode: requestedMode = "auto", maxQaRounds = 1, workers = 2, scopingContext, storage, modelOverride, onProgress, signal, } = options;
+    const parentContext = additionalContext?.trim()
+        ? undefined
+        : await extractConversationContext(sessionClient, sessionID);
+    const effectiveContext = mergeAdditionalContext(additionalContext, parentContext);
+    const contextParts = [];
+    if (effectiveContext) {
+        contextParts.push(`<additional_context>\n${effectiveContext}\n</additional_context>`);
+    }
+    if (scopingContext?.trim()) {
+        contextParts.push(`<scoping_context>\n${scopingContext.trim()}\n</scoping_context>`);
+    }
+    const contextBlocks = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
+    const task = rawTask;
+    const runId = `tw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    const persist = async (mode, status, milestones) => {
+        if (!storage)
+            return;
+        try {
+            await saveTeamworkState(storage, runId, {
+                runId,
+                mode,
+                task: rawTask,
+                status,
+                milestones,
+                updatedAt: Date.now(),
+            });
+        }
+        catch {
+            // Non-fatal persistence error
+        }
+    };
+    const clampedMaxQaRounds = Math.max(0, Math.min(3, Math.floor(maxQaRounds)));
+    const childSessionIDs = [];
+    throwIfAborted(signal, "Teamwork pipeline");
+    await onProgress?.("Teamwork Phase 1: Selecting workflow track...");
+    const mode = await resolveTeamworkMode(sessionClient, sessionID, rawTask, requestedMode);
+    throwIfAborted(signal, "Teamwork pipeline");
+    await persist(mode, "running", [{ name: "track_selected", status: "done" }]);
+    try {
+        if (mode === "discover") {
+            await onProgress?.("Teamwork Duo Discovery: Dispatching Explorer & Empirical Challenger in parallel...");
+            const [explorerRes, challengerRes] = await settleWorkerPair(runIsolatedWorker(sessionClient, sessionID, "Teamwork Explorer", buildTeamworkDiscoveryWorkerPrompt(task, "explorer", contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }), runIsolatedWorker(sessionClient, sessionID, "Teamwork Empirical Challenger", buildTeamworkDiscoveryWorkerPrompt(task, "empirical_challenger", contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }), childSessionIDs);
+            await onProgress?.("Teamwork Duo Discovery: Knowledge Curator synthesizing findings...");
+            const curatorRes = await runIsolatedWorker(sessionClient, sessionID, "Teamwork Knowledge Curator", buildTeamworkKnowledgeCuratorPrompt(task, explorerRes.text, challengerRes.text, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true });
+            childSessionIDs.push(curatorRes.sessionID);
+            await persist(mode, "completed", [
+                { name: "duo_discovery", status: "done" },
+                { name: "knowledge_curation", status: "done" },
+            ]);
+            return {
+                runId,
+                mode,
+                qaRoundsExecuted: 0,
+                childSessionIDs,
+                report: curatorRes.text,
+                gateVerdict: "N/A",
+                gateSummary: "Duo Discovery completed with parallel Explorer + Empirical Challenger + Knowledge Curator.",
+            };
+        }
+        if (mode === "audit") {
+            await onProgress?.("Teamwork Audit Track: Dispatching Forensic Auditor & Victory Auditor in parallel...");
+            const [forensicRes, victoryRes] = await settleWorkerPair(runIsolatedWorker(sessionClient, sessionID, "Teamwork Forensic Auditor", buildTeamworkAuditWorkerPrompt(task, "forensic_auditor", contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }), runIsolatedWorker(sessionClient, sessionID, "Teamwork Victory Auditor", buildTeamworkAuditWorkerPrompt(task, "victory_auditor", contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }), childSessionIDs);
+            const forensicDecision = parseVerificationDecision(forensicRes.text);
+            const victoryDecision = parseVerificationDecision(victoryRes.text);
+            const auditVerdict = forensicDecision.passed && victoryDecision.passed ? "PASS" : "FAIL";
+            await onProgress?.("Teamwork Audit Track: Synthesizing audit report...");
+            const synthRes = await runIsolatedWorker(sessionClient, sessionID, "Teamwork Audit Synthesizer", buildTeamworkSynthesizerPrompt(task, forensicRes.text, victoryRes.text, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true });
+            childSessionIDs.push(synthRes.sessionID);
+            await persist(mode, auditVerdict === "PASS" ? "completed" : "failed", [
+                { name: "forensic_and_victory_audit", status: "done" },
+                { name: "synthesis", status: "done" },
+            ]);
+            return {
+                runId,
+                mode,
+                qaRoundsExecuted: 0,
+                childSessionIDs,
+                report: synthRes.text,
+                gateVerdict: auditVerdict,
+                gateSummary: [
+                    `### Forensic Auditor (${forensicDecision.passed ? "PASS" : "FAIL"})`,
+                    forensicDecision.reason,
+                    "",
+                    `### Victory Auditor (${victoryDecision.passed ? "PASS" : "FAIL"})`,
+                    victoryDecision.reason,
+                ].join("\n"),
+            };
+        }
+        if (mode === "review") {
+            await onProgress?.("Teamwork Review Track: Dispatching parallel Reviewer & Critic...");
+            const [reviewerSettled, criticSettled] = await Promise.allSettled([
+                runIsolatedWorker(sessionClient, sessionID, "Teamwork Reviewer", buildTeamworkReviewTrackPrompt(task, "reviewer", contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }),
+                runIsolatedWorker(sessionClient, sessionID, "Teamwork Critic", buildTeamworkReviewTrackPrompt(task, "critic", contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }),
+            ]);
+            throwIfAborted(signal, "Teamwork pipeline");
+            if (reviewerSettled.status === "rejected" &&
+                criticSettled.status === "rejected") {
+                const revErr = reviewerSettled.reason instanceof Error
+                    ? reviewerSettled.reason.message
+                    : String(reviewerSettled.reason);
+                const critErr = criticSettled.reason instanceof Error
+                    ? criticSettled.reason.message
+                    : String(criticSettled.reason);
+                throw new Error(`Both Teamwork Review Track workers failed: Reviewer: ${revErr}; Critic: ${critErr}`);
+            }
+            if (reviewerSettled.status === "fulfilled") {
+                childSessionIDs.push(reviewerSettled.value.sessionID);
+            }
+            if (criticSettled.status === "fulfilled") {
+                childSessionIDs.push(criticSettled.value.sessionID);
+            }
+            const reviewerText = reviewerSettled.status === "fulfilled"
+                ? reviewerSettled.value.text
+                : `[Reviewer failed: ${reviewerSettled.reason instanceof Error ? reviewerSettled.reason.message : String(reviewerSettled.reason)}]`;
+            const criticText = criticSettled.status === "fulfilled"
+                ? criticSettled.value.text
+                : `[Critic failed: ${criticSettled.reason instanceof Error ? criticSettled.reason.message : String(criticSettled.reason)}]`;
+            await onProgress?.("Teamwork Review Track: Synthesizing executive summary...");
+            const synthRes = await runIsolatedWorker(sessionClient, sessionID, "Teamwork Track Synthesizer", buildTeamworkSynthesizerPrompt(task, reviewerText, criticText, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true });
+            childSessionIDs.push(synthRes.sessionID);
+            await persist(mode, "completed", [
+                { name: "parallel_review", status: "done" },
+                { name: "synthesis", status: "done" },
+            ]);
+            const partialNote = reviewerSettled.status === "rejected"
+                ? " (Reviewer failed; synthesized from Critic only)"
+                : criticSettled.status === "rejected"
+                    ? " (Critic failed; synthesized from Reviewer only)"
+                    : "";
+            return {
+                runId,
+                mode,
+                qaRoundsExecuted: 0,
+                childSessionIDs,
+                report: synthRes.text,
+                gateVerdict: "N/A",
+                gateSummary: `Review track completed with parallel Reviewer + Critic + Track Synthesizer.${partialNote}`,
+            };
+        }
+        if (mode === "colosseum") {
+            const contenderCount = Math.max(2, Math.min(5, Math.floor(workers)));
+            await onProgress?.(`Teamwork Colosseum: Dispatching ${contenderCount} competing contenders in parallel...`);
+            const contenderSettled = await Promise.allSettled(Array.from({ length: contenderCount }, (_, idx) => runIsolatedWorker(sessionClient, sessionID, `Teamwork Colosseum Contender #${idx + 1}`, buildTeamworkColosseumWorkerPrompt(task, idx + 1, contenderCount, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true })));
+            throwIfAborted(signal, "Teamwork pipeline");
+            const proposals = [];
+            const failedContenders = [];
+            contenderSettled.forEach((res, idx) => {
+                if (res.status === "fulfilled") {
+                    childSessionIDs.push(res.value.sessionID);
+                    proposals.push({
+                        label: `Contender #${idx + 1}`,
+                        report: res.value.text,
+                    });
+                }
+                else {
+                    const msg = res.reason instanceof Error ? res.reason.message : String(res.reason);
+                    failedContenders.push(`Contender #${idx + 1}: ${msg}`);
+                }
+            });
+            if (proposals.length === 0) {
+                throw new Error(`All ${contenderCount} Teamwork Colosseum contenders failed: ${failedContenders.join("; ")}`);
+            }
+            await onProgress?.("Teamwork Colosseum: Independent Verifier checking contender claims...");
+            const verifierRes = await runIsolatedWorker(sessionClient, sessionID, "Teamwork Colosseum Verifier", buildTeamworkColosseumVerifierPrompt(task, proposals, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true });
+            childSessionIDs.push(verifierRes.sessionID);
+            await onProgress?.("Teamwork Colosseum: Judge evaluating proposals...");
+            const judgeRes = await runIsolatedWorker(sessionClient, sessionID, "Teamwork Colosseum Judge", buildTeamworkJudgePrompt(task, proposals, contextBlocks, verifierRes.text), modelOverride, signal, undefined, undefined, { readOnly: true });
+            childSessionIDs.push(judgeRes.sessionID);
+            await persist(mode, "completed", [
+                { name: "contenders", status: "done" },
+                { name: "verifier", status: "done" },
+                { name: "judge", status: "done" },
+            ]);
+            return {
+                runId,
+                mode,
+                qaRoundsExecuted: 0,
+                childSessionIDs,
+                report: judgeRes.text,
+                gateVerdict: "N/A",
+                gateSummary: `Colosseum evaluated ${proposals.length}/${contenderCount} independent proposals via independent Verifier + Teamwork Judge.${failedContenders.length > 0 ? ` (${failedContenders.length} failed)` : ""}`,
+            };
+        }
+        // Default: SWE Light Track (Implementer -> Parallel Reviewer + Critic Gate -> QA Fix Loop)
+        await onProgress?.("Teamwork SWE: Dispatching Implementer...");
+        const implRes = await runIsolatedWorker(sessionClient, sessionID, "Teamwork Implementer", buildTeamworkImplementerPrompt(task, contextBlocks), modelOverride, signal);
+        childSessionIDs.push(implRes.sessionID);
+        let currentReport = implRes.text;
+        let qaRoundsExecuted = 0;
+        let gateVerdict = "FAIL";
+        let gateSummary = "";
+        const openIssuesLedger = [];
+        for (let attempt = 0; attempt <= clampedMaxQaRounds; attempt++) {
+            await onProgress?.(`Teamwork SWE: Running parallel Gate Reviewer & Critic (check #${attempt + 1})...`);
+            const [reviewerRes, criticRes] = await settleWorkerPair(runIsolatedWorker(sessionClient, sessionID, `Teamwork Gate Reviewer #${attempt + 1}`, buildTeamworkReviewerPrompt(task, currentReport, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }), runIsolatedWorker(sessionClient, sessionID, `Teamwork Critic #${attempt + 1}`, buildTeamworkCriticPrompt(task, currentReport, contextBlocks), modelOverride, signal, undefined, undefined, { readOnly: true }), childSessionIDs);
+            const revDecision = parseVerificationDecision(reviewerRes.text);
+            const critDecision = parseVerificationDecision(criticRes.text);
+            gateSummary = [
+                `### Gate Reviewer (${revDecision.passed ? "PASS" : "FAIL"})`,
+                revDecision.reason,
+                "",
+                `### Critic (${critDecision.passed ? "PASS" : "FAIL"})`,
+                critDecision.reason,
+            ].join("\n");
+            if (revDecision.passed && critDecision.passed) {
+                gateVerdict = "PASS";
+                break;
+            }
+            openIssuesLedger.push(`- Gate Check #${attempt + 1}: Reviewer=${revDecision.passed ? "PASS" : "FAIL"} (${revDecision.reason}); Critic=${critDecision.passed ? "PASS" : "FAIL"} (${critDecision.reason})`);
+            gateVerdict = "FAIL";
+            if (attempt < clampedMaxQaRounds) {
+                qaRoundsExecuted++;
+                await onProgress?.(`Teamwork SWE: Gate found defects; running QA Fix Round #${qaRoundsExecuted}...`);
+                const qaRes = await runIsolatedWorker(sessionClient, sessionID, `Teamwork QA #${qaRoundsExecuted}`, buildTeamworkQaPrompt(task, currentReport, reviewerRes.text, criticRes.text, qaRoundsExecuted, contextBlocks, openIssuesLedger), modelOverride, signal);
+                childSessionIDs.push(qaRes.sessionID);
+                currentReport = qaRes.text;
+            }
+        }
+        await persist(mode, gateVerdict === "PASS" ? "completed" : "failed", [
+            { name: "implementer", status: "done" },
+            {
+                name: "qa_gate",
+                status: gateVerdict === "PASS" ? "done" : "failed",
+                summary: `${qaRoundsExecuted} QA round(s)`,
+            },
+        ]);
+        return {
+            runId,
+            mode,
+            qaRoundsExecuted,
+            childSessionIDs,
+            report: currentReport,
+            gateVerdict,
+            gateSummary,
+        };
+    }
+    catch (err) {
+        await persist(mode, "failed", [
+            {
+                name: "execution",
+                status: "failed",
+                summary: err instanceof Error ? err.message : String(err),
+            },
+        ]);
+        throw err;
+    }
+}

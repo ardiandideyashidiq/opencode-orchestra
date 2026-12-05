@@ -1,0 +1,369 @@
+import { postToBoard, readBoard, } from "./board.js";
+import { extractConversationContext, mergeAdditionalContext, } from "./context.js";
+import { heuristicClassifySwarm, parseSwarmClassifierDecision, parseSwarmSlices, } from "./parser.js";
+import { runIsolatedWorker, throwIfAborted, } from "./pipeline.js";
+export function buildSwarmClassifyPrompt(task) {
+    return [
+        "Classify the following task into exactly one Swarm orchestration mode:",
+        "- `fanout`: single-stage parallel Swarm Orchestrator (partition task across parallel workers and synthesize).",
+        "- `pipeline`: multi-stage Pipeline Conductor (Stage 1 parallel Generate/Explore -> Stage 2 parallel Critique/Verify -> Stage 3 Synthesis).",
+        "",
+        "Reply with ONLY one word: `fanout` or `pipeline`.",
+        "",
+        `<task>\n${task}\n</task>`,
+    ].join("\n");
+}
+function renderSwarmContextBlock(additionalContext) {
+    const trimmed = additionalContext?.trim();
+    if (!trimmed)
+        return "";
+    return `\n\n<additional_context>\n${trimmed}\n</additional_context>`;
+}
+export function buildSwarmSlicePlannerPrompt(task, workerCount, additionalContext) {
+    return [
+        `Partition the following objective into exactly ${workerCount} distinct, non-overlapping focus slices for parallel Swarm Workers.`,
+        "Each slice should cover a clear aspect (e.g., subsystem, perspective, risk area, or verification angle).",
+        `Output ONLY a numbered list of ${workerCount} concise one-line slice descriptions.`,
+        "",
+        `<objective>\n${task}\n</objective>${renderSwarmContextBlock(additionalContext)}`,
+    ].join("\n");
+}
+export function buildSwarmWorkerPrompt(task, workerId, slice, stageLabel, boardId, additionalContext) {
+    const boardSection = boardId
+        ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` (with \`workerId="${workerId}"\`, optional \`channel\`) at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`, optional \`channel\`, and \`@worker-N\` mentions to tag peers).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
+        : "";
+    return `You are **Swarm Worker (${workerId})** in stage **${stageLabel}**.
+A Synthesizer agent will later review all workers' contributions and consolidate the best elements.
+
+<objective>
+${task}
+</objective>${renderSwarmContextBlock(additionalContext)}
+
+<assigned_slice>
+${slice}
+</assigned_slice>${boardSection}
+
+## Rules
+1. Focus deeply on your <assigned_slice> without duplicating unrelated areas.
+2. Ground every claim in actual workspace files, line numbers, symbols, or command output.
+3. Produce a crisp, self-contained report with:
+   - **Key Findings / Deliverables**
+   - **Evidence & Citations**
+   - **Risks / Open Questions for Synthesizer**`;
+}
+export function buildSwarmCritiqueWorkerPrompt(task, blackboard, stage1Outputs, additionalContext) {
+    return `You are the **Swarm Verification & Critique Worker** (Stage 2 of Pipeline Conductor).
+Review the Stage 1 Swarm Blackboard and worker outputs below.
+
+<objective>
+${task}
+</objective>${renderSwarmContextBlock(additionalContext)}
+
+<swarm_blackboard>
+${blackboard}
+</swarm_blackboard>
+
+<stage1_outputs>
+${stage1Outputs}
+</stage1_outputs>
+
+## Rules
+1. Cross-check claims across workers for contradictions, blind spots, or unverified assumptions.
+2. Spot-check critical file paths, symbols, or behaviors directly in the workspace.
+3. Report:
+   - **Verified Agreements**
+   - **Contradictions & Corrections**
+   - **Missing Coverage / Risks**`;
+}
+export function buildSwarmSentinelPrompt(task, blackboard, stage1Outputs, additionalContext) {
+    return `You are the **Swarm Sentinel & Gap Auditor** (Stage 2 of Pipeline Conductor).
+Audit the Stage 1 worker outputs for silent omissions, unverified claims, and integration risks across slices.
+
+<objective>
+${task}
+</objective>${renderSwarmContextBlock(additionalContext)}
+
+<swarm_blackboard>
+${blackboard}
+</swarm_blackboard>
+
+<stage1_outputs>
+${stage1Outputs}
+</stage1_outputs>
+
+## Rules
+1. Check whether every requirement in <objective> is covered across the union of slices.
+2. Flag any unverified claim, failed worker coverage gap, or cross-slice conflict.
+3. Provide a concise **Sentinel Audit** (Coverage Gaps, Risk Flags, Required Synthesizer Callouts).`;
+}
+export function buildSwarmSynthesizerPrompt(task, mode, blackboard, workerOutputs, critiqueReport, additionalContext) {
+    const critiqueSection = critiqueReport
+        ? `\n\n<stage2_critique>\n${critiqueReport}\n</stage2_critique>`
+        : "";
+    return `You are the **Swarm Synthesizer** (${mode === "pipeline" ? "Pipeline Conductor" : "Swarm Orchestrator"}).
+Consolidate all parallel workers' contributions into a single authoritative final response.
+
+<objective>
+${task}
+</objective>${renderSwarmContextBlock(additionalContext)}
+
+<swarm_blackboard>
+${blackboard}
+</swarm_blackboard>
+
+<worker_outputs>
+${workerOutputs}
+</worker_outputs>${critiqueSection}
+
+## Instructions
+1. Synthesize the strongest, verified elements from every worker into a cohesive, non-redundant answer.
+2. Resolve any contradictions explicitly (preferring evidence-backed findings).
+3. If any worker failed (noted in the blackboard), acknowledge the coverage gap honestly.
+4. End with a clear, actionable summary directly answering <objective>.`;
+}
+export function renderSwarmBlackboard(task, mode, records, stage2Status) {
+    const lines = [
+        `# Swarm Blackboard`,
+        "",
+        `- **Objective**: ${task}`,
+        `- **Orchestration**: \`${mode === "pipeline" ? "Pipeline Conductor" : "Swarm Orchestrator"}\``,
+        `- **Workers**: ${records.filter((r) => r.status === "completed").length}/${records.length} succeeded`,
+        "",
+        "## Worker Status",
+        ...records.map((r) => `- **${r.id}** [\`${r.status}\`]: ${r.slice}${r.worktreeFallback ? " _(shared workspace fallback)_" : ""}${r.error ? ` — _Error: ${r.error}_` : ""}`),
+    ];
+    if (stage2Status) {
+        lines.push("", "## Stage 2 (Critique / Verification)", `- ${stage2Status}`);
+    }
+    return lines.join("\n");
+}
+async function resolveSwarmMode(sessionClient, sessionID, task, requestedMode) {
+    if (requestedMode === "fanout" || requestedMode === "pipeline") {
+        return requestedMode;
+    }
+    try {
+        const res = await sessionClient.generate({
+            sessionID,
+            prompt: buildSwarmClassifyPrompt(task),
+        });
+        return parseSwarmClassifierDecision(res.text, task);
+    }
+    catch {
+        return heuristicClassifySwarm(task);
+    }
+}
+async function planSwarmSlices(sessionClient, sessionID, task, workerCount, additionalContext) {
+    try {
+        const res = await sessionClient.generate({
+            sessionID,
+            prompt: buildSwarmSlicePlannerPrompt(task, workerCount, additionalContext),
+        });
+        return parseSwarmSlices(res.text, workerCount, task);
+    }
+    catch {
+        return parseSwarmSlices("", workerCount, task);
+    }
+}
+export async function runSwarmPipeline(sessionClient, options) {
+    const { sessionID, task, additionalContext, mode: requestedMode = "auto", workers = 3, useWorktree = false, projectID: explicitProjectID, storage, worktree, modelOverride, onProgress, signal, } = options;
+    const workerCount = Math.max(2, Math.min(6, Math.floor(workers)));
+    const childSessionIDs = [];
+    const boardId = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    throwIfAborted(signal, "Swarm pipeline");
+    const parentContext = additionalContext?.trim()
+        ? undefined
+        : await extractConversationContext(sessionClient, sessionID);
+    const effectiveContext = mergeAdditionalContext(additionalContext, parentContext);
+    await onProgress?.("Swarm Phase 1: Selecting orchestration mode & partitioning slices...");
+    const mode = await resolveSwarmMode(sessionClient, sessionID, task, requestedMode);
+    throwIfAborted(signal, "Swarm pipeline");
+    const slices = await planSwarmSlices(sessionClient, sessionID, task, workerCount, effectiveContext);
+    throwIfAborted(signal, "Swarm pipeline");
+    let seedSeq = 0;
+    if (storage) {
+        try {
+            const seedPost = await postToBoard(storage, boardId, {
+                author: "coordinator",
+                to: "all",
+                message: `Mission (${mode}): ${task}\nSlices:\n${slices.map((s, i) => `${i + 1}. worker-${i + 1}: ${s}`).join("\n")}`,
+            });
+            seedSeq = seedPost.seq;
+        }
+        catch {
+            // Non-fatal board seed error
+        }
+    }
+    let effectiveProjectID = explicitProjectID;
+    if (useWorktree && worktree && !effectiveProjectID && sessionClient.get) {
+        try {
+            const parent = await sessionClient.get({ sessionID });
+            effectiveProjectID = parent?.projectID;
+        }
+        catch {
+            // Ignore if session.get fails
+        }
+    }
+    const createdWorktrees = slices.map(() => undefined);
+    const worktreeFallbacks = slices.map(() => false);
+    let worktreesUsed = 0;
+    try {
+        if (useWorktree && worktree && effectiveProjectID) {
+            throwIfAborted(signal, "Swarm pipeline");
+            await onProgress?.(`Swarm Phase 1b: Provisioning ${workerCount} isolated git worktrees...`);
+            await Promise.all(slices.map(async (_, idx) => {
+                try {
+                    const wt = await worktree.create({
+                        projectID: effectiveProjectID,
+                        name: `${boardId}-w${idx + 1}`,
+                    });
+                    createdWorktrees[idx] = { directory: wt.directory };
+                    worktreesUsed++;
+                }
+                catch {
+                    // Gracefully fall back to shared workspace if worktree creation fails
+                    createdWorktrees[idx] = undefined;
+                    worktreeFallbacks[idx] = true;
+                }
+            }));
+            throwIfAborted(signal, "Swarm pipeline");
+        }
+        else if (useWorktree) {
+            worktreeFallbacks.fill(true);
+        }
+        await onProgress?.(`Swarm Stage 1: Running ${workerCount} parallel Swarm Workers...`);
+        const settled = await Promise.allSettled(slices.map((slice, idx) => runIsolatedWorker(sessionClient, sessionID, `Swarm Worker #${idx + 1}`, buildSwarmWorkerPrompt(task, `worker-${idx + 1}`, slice, mode === "pipeline" ? "Stage 1 (Generate/Explore)" : "Parallel Fan-Out", storage ? boardId : undefined, effectiveContext), modelOverride, signal, createdWorktrees[idx], undefined, storage
+            ? {
+                swarmWorker: {
+                    boardId,
+                    workerId: `worker-${idx + 1}`,
+                    initialSeenSeq: seedSeq,
+                },
+            }
+            : undefined)));
+        throwIfAborted(signal, "Swarm pipeline");
+        const records = settled.map((res, idx) => {
+            const id = `worker-${idx + 1}`;
+            const slice = slices[idx];
+            const wtDir = createdWorktrees[idx]?.directory;
+            const wtFallback = worktreeFallbacks[idx];
+            if (res.status === "fulfilled") {
+                childSessionIDs.push(res.value.sessionID);
+                return {
+                    id,
+                    slice,
+                    status: "completed",
+                    sessionID: res.value.sessionID,
+                    ...(wtDir ? { worktreeDirectory: wtDir } : {}),
+                    ...(wtFallback ? { worktreeFallback: true } : {}),
+                    output: res.value.text,
+                };
+            }
+            return {
+                id,
+                slice,
+                status: "failed",
+                ...(wtDir ? { worktreeDirectory: wtDir } : {}),
+                ...(wtFallback ? { worktreeFallback: true } : {}),
+                error: res.reason instanceof Error ? res.reason.message : String(res.reason),
+            };
+        });
+        const succeeded = records.filter((r) => r.status === "completed");
+        const failed = records.filter((r) => r.status === "failed");
+        if (succeeded.length === 0) {
+            throw new Error(`All ${workerCount} Swarm Workers failed: ${failed.map((f) => `${f.id}: ${f.error}`).join("; ")}`);
+        }
+        const workerOutputsText = succeeded
+            .map((r) => `<worker id="${r.id}" slice="${r.slice}">\n${r.output}\n</worker>`)
+            .join("\n\n");
+        let critiqueReport;
+        let stage2Status;
+        if (mode === "pipeline") {
+            const stage1Blackboard = renderSwarmBlackboard(task, mode, records);
+            await onProgress?.("Swarm Stage 2 (Pipeline Conductor): Running Verification & Critique + Sentinel Audit in parallel...");
+            const [critiqueSettled, sentinelSettled] = await Promise.allSettled([
+                runIsolatedWorker(sessionClient, sessionID, "Swarm Pipeline Critique", buildSwarmCritiqueWorkerPrompt(task, stage1Blackboard, workerOutputsText, effectiveContext), modelOverride, signal, undefined, undefined, { readOnly: true }),
+                runIsolatedWorker(sessionClient, sessionID, "Swarm Pipeline Sentinel", buildSwarmSentinelPrompt(task, stage1Blackboard, workerOutputsText, effectiveContext), modelOverride, signal, undefined, undefined, { readOnly: true }),
+            ]);
+            if (signal?.aborted) {
+                throw new Error("Swarm pipeline aborted.");
+            }
+            const stage2Parts = [];
+            const stage2Labels = [];
+            if (critiqueSettled.status === "fulfilled") {
+                childSessionIDs.push(critiqueSettled.value.sessionID);
+                stage2Parts.push(`## Verification & Critique\n${critiqueSettled.value.text}`);
+                stage2Labels.push(`Critique (${critiqueSettled.value.sessionID})`);
+            }
+            else {
+                const msg = critiqueSettled.reason instanceof Error
+                    ? critiqueSettled.reason.message
+                    : String(critiqueSettled.reason);
+                stage2Labels.push(`Critique failed: ${msg}`);
+            }
+            if (sentinelSettled.status === "fulfilled") {
+                childSessionIDs.push(sentinelSettled.value.sessionID);
+                stage2Parts.push(`## Sentinel & Gap Audit\n${sentinelSettled.value.text}`);
+                stage2Labels.push(`Sentinel (${sentinelSettled.value.sessionID})`);
+            }
+            else {
+                const msg = sentinelSettled.reason instanceof Error
+                    ? sentinelSettled.reason.message
+                    : String(sentinelSettled.reason);
+                stage2Labels.push(`Sentinel failed: ${msg}`);
+            }
+            if (stage2Parts.length > 0) {
+                critiqueReport = stage2Parts.join("\n\n");
+                stage2Status = `Completed: ${stage2Labels.join(", ")}`;
+            }
+            else {
+                stage2Status = `Failed (continuing to Synthesizer): ${stage2Labels.join("; ")}`;
+            }
+        }
+        const finalBlackboard = renderSwarmBlackboard(task, mode, records, stage2Status);
+        let boardPostsCount = 0;
+        let boardLogSection = "";
+        if (storage) {
+            try {
+                const posts = await readBoard(storage, boardId, 0);
+                boardPostsCount = posts.length;
+                if (posts.length > 0) {
+                    boardLogSection =
+                        "\n\n<shared_board_log>\n" +
+                            posts
+                                .map((p) => `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`)
+                                .join("\n") +
+                            "\n</shared_board_log>";
+                }
+            }
+            catch {
+                // Non-fatal board read error
+            }
+        }
+        await onProgress?.("Swarm Final Stage: Consolidating results via Synthesizer...");
+        const synthRes = await runIsolatedWorker(sessionClient, sessionID, "Swarm Synthesizer", buildSwarmSynthesizerPrompt(task, mode, finalBlackboard, workerOutputsText + boardLogSection, critiqueReport, effectiveContext), modelOverride, signal, undefined, undefined, { readOnly: true });
+        childSessionIDs.push(synthRes.sessionID);
+        return {
+            boardId,
+            boardPostsCount,
+            worktreesUsed,
+            mode,
+            workerCount,
+            succeededWorkers: succeeded.length,
+            failedWorkers: failed.length,
+            childSessionIDs,
+            blackboard: finalBlackboard,
+            report: synthRes.text,
+        };
+    }
+    finally {
+        if (worktree && effectiveProjectID && worktreesUsed > 0) {
+            await Promise.allSettled(createdWorktrees
+                .filter((wt) => Boolean(wt))
+                .map((wt) => worktree.remove({
+                projectID: effectiveProjectID,
+                directory: wt.directory,
+                force: true,
+            })));
+        }
+    }
+}

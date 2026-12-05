@@ -2,7 +2,7 @@
 
 ## 1. Instalasi di `opencode.jsonc`
 
-Pasang langsung dari GitHub tanpa clone manual—OpenCode yang mengambil repositorinya, dan script `prepare` akan membangun `dist/` saat instalasi:
+Pasang langsung dari GitHub tanpa clone manual—OpenCode yang mengambil repositorinya; `dist/` sudah termasuk di repo, script `prepare` hanya sebagai cadangan:
 
 ```sh
 opencode plugin add github:ardiandideyashidiq/opencode-orchestra#main
