@@ -7,7 +7,7 @@ Model-agnostic OpenCode V2 (`@opencode/plugin`) plugin implementing `/boost`, `/
 - Runtime/toolchain: **Bun** + **TypeScript** (`"type": "module"`, `NodeNext` resolution).
 - `bun install` — install `@opencode/plugin` and dev dependencies.
 - `bun run typecheck` — `tsc --noEmit`.
-- `bun run build` — compile `src/` into `dist/`. Always rebuild after editing `src/` so `opencode.jsonc` (`"./"`) loads fresh JS; `prepublishOnly` rebuilds before `bun publish`.
+- `bun run build` — compile `src/` into `dist/`. Always rebuild after editing `src/` so local configs using `"package": "./"` load fresh JS; `prepublishOnly` rebuilds before `bun publish`.
 - `bun test` — run all unit/contract tests in `tests/` (fast, offline, no live LLM calls).
 
 ## Layout & entrypoints
@@ -21,7 +21,6 @@ Model-agnostic OpenCode V2 (`@opencode/plugin`) plugin implementing `/boost`, `/
 - `src/session-registry.ts` — runtime session state & hooks: read-only tool stripping (including shell tools) via `session.hook("context")`, bounded coordinator role reminders, and Swarm worker read-cursor / `experimental.idle` park-guard.
 - `src/parser.ts` — CLI flag parsers, `provider/model` parser, assistant message extractor, slice/verdict parsers, and `heuristicClassifyTeamwork`.
 - `src/prompts.ts` — model-agnostic prompt templates for `/boost`.
-- `opencode.jsonc` — local plugin registration (`"package": "./"`; bare `"."` is treated by OpenCode as an npm package spec and fails).
 - `docs/` — architecture, configuration, and reverse-engineering notes (`docs/README.md`).
 
 ## OpenCode V2 quirks & invariants

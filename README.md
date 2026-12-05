@@ -53,7 +53,7 @@ Dengan opsi konfigurasi:
 
 `@latest` mengikuti rilis terbaru lewat `opencode plugin update`; gunakan nomor versi tetap (mis. `@1.0.0`) untuk mem-pin. Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
-Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build`, dan arahkan config ke `"package": "./"` seperti di `opencode.jsonc` repo ini.
+Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build`, dan tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm).
 
 ## Penggunaan
 

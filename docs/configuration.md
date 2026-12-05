@@ -41,7 +41,7 @@ Dengan opsi konfigurasi lengkap:
 }
 ```
 
-`@latest` mengikuti rilis terbaru lewat `opencode plugin update`; gunakan versi tetap (mis. `@1.0.0`) untuk mem-pin. Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build` dan pakai `"package": "./"` seperti `opencode.jsonc` di repo ini. Cek status dengan `opencode plugin list` / `opencode plugin check`.
+`@latest` mengikuti rilis terbaru lewat `opencode plugin update`; gunakan versi tetap (mis. `@1.0.0`) untuk mem-pin. Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build` dan tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm). Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
 ### Tabel Opsi Plugin
 
