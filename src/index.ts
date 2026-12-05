@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin";
+import { dispatchBackground, type VerificationOutcome } from "./dispatch.js";
 import {
   checkPeerWait,
   getBoardHead,
@@ -21,13 +22,12 @@ import {
   runTeamworkPipeline,
   type TeamworkPipelineResult,
 } from "./teamwork.js";
+import { verifyReportAutomatically } from "./verify.js";
 import {
   advanceSwarmWorkerOnOwnPost,
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
-  getSwarmWorkerSession,
-  markSwarmWorkerRead,
   registerCoordinatorSession,
   resetSessionRegistry,
   unregisterCoordinatorSession,
@@ -44,6 +44,8 @@ interface PluginConfig {
   swarmWorkers?: number;
   model?: string;
 }
+
+type VerificationMode = "coder" | "investigate" | "review" | "generic";
 
 function clampInt(
   value: unknown,
@@ -99,6 +101,12 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
   };
 }
 
+function verificationMode(requested: string): VerificationMode {
+  return requested === "investigate" || requested === "review" || requested === "coder"
+    ? requested
+    : "generic";
+}
+
 function formatBoostOutput(result: BoostPipelineResult): string {
   const pipelineName =
     result.mode === "coder" ? "DeepCoder" : "DeepInvestigator";
@@ -109,10 +117,6 @@ function formatBoostOutput(result: BoostPipelineResult): string {
     `- **Isolated sub-sessions**: ${result.childSessionIDs.length}`,
     "",
     result.report,
-    "",
-    "---",
-    "## Orchestrator Spot-Check",
-    result.verificationNote,
   ].join("\n");
 }
 
@@ -135,8 +139,6 @@ function formatTeamworkOutput(result: TeamworkPipelineResult): string {
     "",
     result.report,
     "",
-    "---",
-    "## Gate & Review Summary",
     result.gateSummary,
   ].join("\n");
 }
@@ -152,10 +154,36 @@ function formatSwarmOutput(result: SwarmPipelineResult): string {
     "",
     result.report,
     "",
-    "---",
     result.blackboard,
   ].join("\n");
 }
+
+function dispatchDirective(
+  role: "boost" | "teamwork" | "swarm",
+  args: object,
+  mode: VerificationMode,
+  askFirst: boolean,
+): string {
+  return [
+    `[Orchestra ${role} command] The latest user message is the original request. Do not solve it inline and do not delegate it to a generic subagent.`,
+    askFirst
+      ? "Ask concise scoping questions first, then call the tool with the user's answers."
+      : `Call the \`${role}\` tool now with these arguments, keeping the task verbatim.`,
+    JSON.stringify(args),
+    `One ${role} head orchestrator will control every worker and verifier subagent. The tool returns at once, so tell the user only what was dispatched and end this turn.`,
+    "When the completion arrives, confirm the material claims in the workspace, then reply only with the answer to the original request. Leave out the process, who was right or wrong, mistakes, confidence language, and the verification narrative.",
+    `Verification mode: ${mode}.`,
+  ].join("\n");
+}
+
+const EMPTY_TASK_DIRECTIVE: Record<"boost" | "teamwork" | "swarm", string> = {
+  boost:
+    "The user invoked /boost without an inline task. If the conversation has a clear pending task, call boost with that task. Otherwise show /boost [--coder | --investigate] [--rounds=N] <task>. Do not invent a task.",
+  teamwork:
+    "The user invoked /teamwork without an inline task. If a clear pending task exists, call teamwork with it. Otherwise show /teamwork [--swe | --review | --audit | --discover | --colosseum] <task>. Do not invent a task.",
+  swarm:
+    "The user invoked /swarm without an inline task. If a clear pending task exists, call swarm with it. Otherwise show /swarm [--fanout | --pipeline] <task>. Do not invent a task.",
+};
 
 export default Plugin.define({
   id: "opencode.orchestra",
@@ -167,6 +195,34 @@ export default Plugin.define({
 
     const formatModelSpec = (ref: ModelRef | undefined): string | undefined =>
       ref ? `${ref.providerID}/${ref.id}` : undefined;
+
+    const runVerifier = async (
+      sessionID: string,
+      task: string,
+      report: string,
+      mode: VerificationMode,
+      modelOverride?: ModelRef,
+      verifierTitle?: string,
+    ): Promise<VerificationOutcome> => {
+      const result = await verifyReportAutomatically(ctx.session, {
+        sessionID,
+        task,
+        report,
+        mode,
+        verifierTitle,
+        maxVerificationRounds: pluginCfg.maxExtraVerificationRounds + 1,
+        ...(modelOverride ? { modelOverride } : {}),
+      });
+      if (!result.blocked) return { status: "verified", detail: "" };
+      return {
+        status: "blocked",
+        detail: result.blockers.join("; "),
+      };
+    };
+
+    const dispatched = (role: string, runID: string) => ({
+      content: `Dispatched ${runID}. One ${role} head orchestrator owns all worker and verifier subagents. Tell the user only what was dispatched, then end this turn.`,
+    });
 
     const cmdReg = await ctx.command.transform((editor) => {
       editor.add({
@@ -187,36 +243,15 @@ export default Plugin.define({
                 }
               : {}),
           };
-
-          if (parsed.task) {
-            registerCoordinatorSession(sessionID, "boost");
-          }
+          registerCoordinatorSession(sessionID, "boost", {
+            directive: parsed.task
+              ? dispatchDirective("boost", baseArgs, verificationMode(parsed.mode), false)
+              : EMPTY_TASK_DIRECTIVE.boost,
+          });
           await ctx.session.prompt({
             ...prompt,
             sessionID,
-            text: parsed.task
-              ? [
-                  "You are the **Boost Orchestrator**.",
-                  "Immediately invoke the `boost` tool (do not solve the task manually first) using the base arguments below:",
-                  "```json",
-                  JSON.stringify(baseArgs, null, 2),
-                  "```",
-                  "",
-                  "### Rules for `task` and `additionalContext`",
-                  "- Keep `task` **verbatim** as provided above (do not rephrase or inject your own solution).",
-                  "- **First turn**: omit `additionalContext`.",
-                  "- **Follow-up turn**: include `additionalContext` summarizing only the relevant facts, decisions, file paths, or constraints from earlier turns that the worker needs to understand `task` (do not include your own proposed solution).",
-                  "- Present the verified result clearly to the user after the tool completes.",
-                ].join("\n")
-              : [
-                  "You are the **Boost Orchestrator**.",
-                  "The user invoked `/boost` without an inline task.",
-                  "- If earlier turns in this conversation contain a clear pending task or request, immediately invoke the `boost` tool with `task` capturing that request verbatim, `additionalContext` summarizing the relevant prior-turn context, and the base options below.",
-                  "- Otherwise, briefly show the usage: `/boost [--coder | --investigate] [--rounds=N] [--model=provider/model] <task>`.",
-                  "```json",
-                  JSON.stringify(baseArgs, null, 2),
-                  "```",
-                ].join("\n"),
+            text: prompt.text || "/boost",
             delivery,
           });
         },
@@ -244,46 +279,15 @@ export default Plugin.define({
                 }
               : {}),
           };
-
-          if (!parsed.task) {
-            await ctx.session.prompt({
-              ...prompt,
-              sessionID,
-              text: [
-                "You are the **Teamwork Orchestrator**.",
-                "The user invoked `/teamwork` without an inline task.",
-                "- If earlier turns in this conversation contain a clear pending task, invoke the `teamwork` tool with `task` verbatim, `additionalContext` summarizing relevant prior-turn context, and the base options below.",
-                "- Otherwise, briefly show the usage: `/teamwork [--swe | --review | --audit | --discover | --colosseum] [--qa-rounds=N] [--workers=N] [--no-interview] [--model=provider/model] <task>`.",
-                "```json",
-                JSON.stringify(baseArgs, null, 2),
-                "```",
-              ].join("\n"),
-              delivery,
-            });
-            return;
-          }
-
-          registerCoordinatorSession(sessionID, "teamwork");
+          registerCoordinatorSession(sessionID, "teamwork", {
+            directive: parsed.task
+              ? dispatchDirective("teamwork", baseArgs, verificationMode(parsed.mode), !parsed.skipInterview)
+              : EMPTY_TASK_DIRECTIVE.teamwork,
+          });
           await ctx.session.prompt({
             ...prompt,
             sessionID,
-            text: parsed.skipInterview
-              ? [
-                  "You are the **Teamwork Orchestrator**.",
-                  "Immediately invoke the `teamwork` tool (do not solve the task manually first) using the base arguments below:",
-                  "```json",
-                  JSON.stringify(baseArgs, null, 2),
-                  "```",
-                  "Keep `task` verbatim. On follow-up turns, include `additionalContext` summarizing relevant prior-turn context (without injecting your own solution). Then present the verified result clearly to the user.",
-                ].join("\n")
-              : [
-                  "You are the **Teamwork Orchestrator**.",
-                  "Before dispatching workers, conduct a brief upfront **scoping interview** (2–4 concise multiple-choice/clarifying questions about scope, constraints, and acceptance criteria) using the `question` tool (unless the task is already 100% unambiguous).",
-                  "Once the user answers, immediately invoke the `teamwork` tool with the base arguments below plus `scopingContext` (their answers) and, on follow-up turns, `additionalContext` summarizing relevant prior-turn context. Keep `task` verbatim:",
-                  "```json",
-                  JSON.stringify(baseArgs, null, 2),
-                  "```",
-                ].join("\n"),
+            text: prompt.text || "/teamwork",
             delivery,
           });
         },
@@ -311,31 +315,15 @@ export default Plugin.define({
                 }
               : {}),
           };
-
-          if (parsed.task) {
-            registerCoordinatorSession(sessionID, "swarm");
-          }
+          registerCoordinatorSession(sessionID, "swarm", {
+            directive: parsed.task
+              ? dispatchDirective("swarm", baseArgs, "generic", false)
+              : EMPTY_TASK_DIRECTIVE.swarm,
+          });
           await ctx.session.prompt({
             ...prompt,
             sessionID,
-            text: parsed.task
-              ? [
-                  "You are the **Swarm Orchestrator**.",
-                  "Immediately invoke the `swarm` tool (do not solve the task manually first) using the base arguments below:",
-                  "```json",
-                  JSON.stringify(baseArgs, null, 2),
-                  "```",
-                  "Keep `task` verbatim. On follow-up turns, include `additionalContext` summarizing relevant prior-turn context (without injecting your own solution). Then present the verified result clearly to the user.",
-                ].join("\n")
-              : [
-                  "You are the **Swarm Orchestrator**.",
-                  "The user invoked `/swarm` without an inline task.",
-                  "- If earlier turns in this conversation contain a clear pending task, invoke the `swarm` tool with `task` verbatim, `additionalContext` summarizing relevant prior-turn context, and the base options below.",
-                  "- Otherwise, briefly show the usage: `/swarm [--fanout | --pipeline] [--workers=N] [--worktree] [--model=provider/model] <task>`.",
-                  "```json",
-                  JSON.stringify(baseArgs, null, 2),
-                  "```",
-                ].join("\n"),
+            text: prompt.text || "/swarm",
             delivery,
           });
         },
@@ -394,29 +382,41 @@ export default Plugin.define({
             model?: string;
           };
 
-          try {
-            const result = await runBoostPipeline(ctx.session, {
-              sessionID: context.sessionID,
-              task: input.task,
-              additionalContext: input.additionalContext,
-              continueSessionID: input.continueSessionID,
-              mode: input.mode ?? pluginCfg.defaultMode,
-              improvementRounds: input.rounds ?? pluginCfg.improvementRounds,
-              maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
-              modelOverride:
-                parseModelRef(input.model) ?? pluginCfg.modelOverride,
-              signal: context.signal,
-              onProgress: async (status) => {
-                await context.progress({ status });
-              },
-            });
-
-            return {
-              content: formatBoostOutput(result),
-            };
-          } finally {
-            unregisterCoordinatorSession(context.sessionID);
-          }
+          const modelOverride =
+            parseModelRef(input.model) ?? pluginCfg.modelOverride;
+          const requestedMode = input.mode ?? pluginCfg.defaultMode;
+          let report = "";
+          const runID = dispatchBackground({
+            session: ctx.session,
+            sessionID: context.sessionID,
+            role: "boost",
+            task: input.task,
+            run: async () => {
+              const result = await runBoostPipeline(ctx.session, {
+                sessionID: context.sessionID,
+                task: input.task,
+                additionalContext: input.additionalContext,
+                continueSessionID: input.continueSessionID,
+                mode: requestedMode,
+                improvementRounds: input.rounds ?? pluginCfg.improvementRounds,
+                maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
+                modelOverride,
+              });
+              report = formatBoostOutput(result);
+              return report;
+            },
+            verify: () =>
+              runVerifier(
+                context.sessionID,
+                input.task,
+                report,
+                verificationMode(requestedMode),
+                modelOverride,
+                "Boost Final Verifier",
+              ),
+          });
+          unregisterCoordinatorSession(context.sessionID);
+          return dispatched("boost", runID);
         },
       });
 
@@ -477,30 +477,41 @@ export default Plugin.define({
             model?: string;
           };
 
-          try {
-            const result = await runTeamworkPipeline(ctx.session, {
-              sessionID: context.sessionID,
-              task: input.task,
-              additionalContext: input.additionalContext,
-              mode: input.mode ?? pluginCfg.teamworkDefaultMode,
-              maxQaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
-              workers: input.workers ?? pluginCfg.teamworkWorkers,
-              scopingContext: input.scopingContext,
-              storage: ctx.storage,
-              modelOverride:
-                parseModelRef(input.model) ?? pluginCfg.modelOverride,
-              signal: context.signal,
-              onProgress: async (status) => {
-                await context.progress({ status });
-              },
-            });
-
-            return {
-              content: formatTeamworkOutput(result),
-            };
-          } finally {
-            unregisterCoordinatorSession(context.sessionID);
-          }
+          const modelOverride =
+            parseModelRef(input.model) ?? pluginCfg.modelOverride;
+          const requestedMode = input.mode ?? pluginCfg.teamworkDefaultMode;
+          let report = "";
+          const runID = dispatchBackground({
+            session: ctx.session,
+            sessionID: context.sessionID,
+            role: "teamwork",
+            task: input.task,
+            run: async () => {
+              const result = await runTeamworkPipeline(ctx.session, {
+                sessionID: context.sessionID,
+                task: input.task,
+                additionalContext: input.additionalContext,
+                mode: requestedMode,
+                maxQaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
+                workers: input.workers ?? pluginCfg.teamworkWorkers,
+                scopingContext: input.scopingContext,
+                storage: ctx.storage,
+                modelOverride,
+              });
+              report = formatTeamworkOutput(result);
+              return report;
+            },
+            verify: () =>
+              runVerifier(
+                context.sessionID,
+                input.task,
+                report,
+                verificationMode(requestedMode),
+                modelOverride,
+              ),
+          });
+          unregisterCoordinatorSession(context.sessionID);
+          return dispatched("teamwork", runID);
         },
       });
 
@@ -553,30 +564,34 @@ export default Plugin.define({
             model?: string;
           };
 
-          try {
-            const result = await runSwarmPipeline(ctx.session, {
-              sessionID: context.sessionID,
-              task: input.task,
-              additionalContext: input.additionalContext,
-              mode: input.mode ?? pluginCfg.swarmDefaultMode,
-              workers: input.workers ?? pluginCfg.swarmWorkers,
-              useWorktree: input.useWorktree ?? false,
-              storage: ctx.storage,
-              worktree: ctx.worktree,
-              modelOverride:
-                parseModelRef(input.model) ?? pluginCfg.modelOverride,
-              signal: context.signal,
-              onProgress: async (status) => {
-                await context.progress({ status });
-              },
-            });
-
-            return {
-              content: formatSwarmOutput(result),
-            };
-          } finally {
-            unregisterCoordinatorSession(context.sessionID);
-          }
+          const modelOverride =
+            parseModelRef(input.model) ?? pluginCfg.modelOverride;
+          let report = "";
+          const runID = dispatchBackground({
+            session: ctx.session,
+            sessionID: context.sessionID,
+            role: "swarm",
+            task: input.task,
+            run: async () => {
+              const result = await runSwarmPipeline(ctx.session, {
+                sessionID: context.sessionID,
+                task: input.task,
+                additionalContext: input.additionalContext,
+                mode: input.mode ?? pluginCfg.swarmDefaultMode,
+                workers: input.workers ?? pluginCfg.swarmWorkers,
+                useWorktree: input.useWorktree ?? false,
+                storage: ctx.storage,
+                worktree: ctx.worktree,
+                modelOverride,
+              });
+              report = formatSwarmOutput(result);
+              return report;
+            },
+            verify: () =>
+              runVerifier(context.sessionID, input.task, report, "generic", modelOverride),
+          });
+          unregisterCoordinatorSession(context.sessionID);
+          return dispatched("swarm", runID);
         },
       });
 
@@ -599,13 +614,9 @@ export default Plugin.define({
               type: "string",
               description: "Optional recipient (e.g. all, worker-2, coordinator).",
             },
-            channel: {
-              type: "string",
-              description: "Optional channel name (default 'general', e.g. 'findings', 'blockers', 'handoffs').",
-            },
             message: {
               type: "string",
-              description: "Concise status, finding, or blocker to share. Supports @worker-N mentions.",
+              description: "Concise status, finding, or blocker to share.",
             },
           },
           required: ["boardId", "author", "message"],
@@ -616,18 +627,16 @@ export default Plugin.define({
             boardId: string;
             author: string;
             to?: string;
-            channel?: string;
             message: string;
           };
           const post = await postToBoard(ctx.storage, input.boardId, {
             author: input.author,
             to: input.to,
-            channel: input.channel,
             message: input.message,
           });
           advanceSwarmWorkerOnOwnPost(input.boardId, input.author, post.seq);
           return {
-            content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}.`,
+            content: `Posted #${post.seq} to board ${input.boardId}.`,
           };
         },
       });
@@ -643,14 +652,6 @@ export default Plugin.define({
               type: "string",
               description: "The Swarm board identifier provided in your prompt.",
             },
-            workerId: {
-              type: "string",
-              description: "Optional worker ID (e.g. worker-1) to advance your read cursor.",
-            },
-            channel: {
-              type: "string",
-              description: "Optional channel filter (e.g. 'general', 'findings', 'blockers').",
-            },
             afterSeq: {
               type: "integer",
               minimum: 0,
@@ -660,30 +661,16 @@ export default Plugin.define({
           required: ["boardId"],
           additionalProperties: false,
         },
-        execute: async (rawInput, context) => {
+        execute: async (rawInput) => {
           const input = rawInput as {
             boardId: string;
-            workerId?: string;
-            channel?: string;
             afterSeq?: number;
           };
           const posts = await readBoard(
             ctx.storage,
             input.boardId,
             input.afterSeq ?? 0,
-            input.channel,
           );
-          if (posts.length > 0 && !input.channel) {
-            const latestSeq = Math.max(...posts.map((p) => p.seq));
-            const effectiveWorkerId =
-              input.workerId ??
-              (getSwarmWorkerSession(context.sessionID)?.boardId === input.boardId
-                ? getSwarmWorkerSession(context.sessionID)?.workerId
-                : undefined);
-            if (effectiveWorkerId) {
-              markSwarmWorkerRead(input.boardId, effectiveWorkerId, latestSeq);
-            }
-          }
           if (posts.length === 0) {
             return { content: "(no new posts on board)" };
           }
@@ -691,7 +678,7 @@ export default Plugin.define({
             content: posts
               .map(
                 (p) =>
-                  `#${p.seq}${p.channel && p.channel !== "general" ? ` [#${p.channel}]` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                  `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
               )
               .join("\n"),
           };
@@ -717,7 +704,7 @@ export default Plugin.define({
           const input = rawInput as { boardId: string };
           const head = await getBoardHead(ctx.storage, input.boardId);
           return {
-            content: JSON.stringify(head),
+            content: `boardId="${input.boardId}" latestSeq=${head.latestSeq} totalPosts=${head.totalPosts} authors=${head.authors.join(", ") || "(none)"}`,
           };
         },
       });
@@ -758,20 +745,16 @@ export default Plugin.define({
             input.workerId,
             input.afterSeq ?? 0,
           );
-          markSwarmWorkerRead(input.boardId, input.workerId, status.latestSeq);
           if (!status.hasUnreadPeerActivity) {
-            return {
-              content: `No unread peer messages for ${input.workerId} (latestSeq=${status.latestSeq}). Safe to finalize.`,
-            };
+            return { content: "(no unread peer activity)" };
           }
-          const formatted = status.unreadForWorker
-            .map(
-              (p) =>
-                `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
-            )
-            .join("\n");
           return {
-            content: `Unread peer messages for ${input.workerId} (latestSeq=${status.latestSeq}):\n${formatted}`,
+            content: status.unreadForWorker
+              .map(
+                (p) =>
+                  `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+              )
+              .join("\n"),
           };
         },
       });
@@ -779,22 +762,22 @@ export default Plugin.define({
     if (toolReg) registrations.push(toolReg);
 
     if (typeof ctx.session.hook === "function") {
-      const ctxHookReg = await ctx.session.hook("context", async (event) => {
+      const ctxHookReg = await ctx.session.hook("context", async (event: any) => {
         await applyContextHook(event, ctx.storage);
       });
       if (ctxHookReg) registrations.push(ctxHookReg);
-      const idleHookReg = await ctx.session.hook("experimental.idle", async (event) => {
+
+      const idleHookReg = await ctx.session.hook("experimental.idle", async (event: any) => {
         clearCoordinatorOnIdle(event.sessionID);
-        await applyIdleParkGuardHook(event, ctx.storage, ctx.session);
+        await applyIdleParkGuardHook(event, ctx.storage, ctx.session as any);
       });
       if (idleHookReg) registrations.push(idleHookReg);
     }
 
-    await ctx.command.reload();
-    await ctx.tool.reload();
-
     return async () => {
-      await Promise.allSettled(registrations.map((reg) => reg.dispose()));
+      for (const registration of registrations) {
+        await registration.dispose().catch(() => {});
+      }
       resetSessionRegistry();
     };
   },

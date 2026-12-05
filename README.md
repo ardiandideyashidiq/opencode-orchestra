@@ -31,6 +31,8 @@ Untuk pengembangan lokal: `bun install && bun run build`, lalu tambahkan `"packa
 
 ## Penggunaan
 
+Perintah `/boost`, `/teamwork`, dan `/swarm` menjalankan pipeline di background tanpa menampilkan prompt internal. Setelah pemeriksaan oleh verifier independen, sesi utama menerima hasil atau informasi tentang kendala. Sidebar TUI menampilkan aktivitas Boost untuk sesi yang sedang dibuka.
+
 ```text
 /boost Perbaiki race condition di connection pool dan tambahkan stress test
 /boost --investigate Telusuri kenapa request timeout melonjak di atas 2MB

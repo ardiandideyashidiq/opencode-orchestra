@@ -97,3 +97,13 @@ Agen OpenCode juga dapat memanggil langsung tool berikut:
 - `swarm_board_read({ boardId, afterSeq?, channel?, workerId? })`
 - `swarm_board_head({ boardId })`
 - `swarm_wait_check({ boardId, workerId, afterSeq? })`
+
+---
+
+## 4. Alur Dispatch dan Verifikasi
+
+1. Slash command menampilkan pesan pengguna apa adanya. Direktif orchestrator masuk ke context model, bukan ke percakapan.
+2. Tool mengembalikan konfirmasi dispatch segera. Satu head orchestrator mengendalikan seluruh worker dan verifier.
+3. Setelah pipeline selesai, verifier subagent independen memeriksa klaim terhadap workspace. Untuk kerja coding ia menjalankan build atau test yang relevan.
+4. Hanya jawaban `STATUS: PASS` yang dinggap verified. Jika verifier terblokir atau tidak konklusif setelah percobaan terbatas, completion menyebut blocker konkret, bukan melaporkan laporan worker sebagai hasil.
+5. Sesi utama memeriksa klaim yang material dan menjawab hanya pertanyaan pengguna, tanpa narasi proses atau siapa yang benar.
