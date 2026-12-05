@@ -28,9 +28,11 @@ import {
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
+  hasPendingRun,
   registerCoordinatorSession,
   resetSessionRegistry,
   unregisterCoordinatorSession,
+  WAIT_FOR_ORCHESTRA,
 } from "./session-registry.js";
 
 interface PluginConfig {
@@ -162,16 +164,12 @@ function dispatchDirective(
   role: "boost" | "teamwork" | "swarm",
   args: object,
   mode: VerificationMode,
-  askFirst: boolean,
 ): string {
   return [
     `[Orchestra ${role} command] The latest user message is the original request. Do not solve it inline and do not delegate it to a generic subagent.`,
-    askFirst
-      ? "Ask concise scoping questions first, then call the tool with the user's answers."
-      : `Call the \`${role}\` tool now with these arguments, keeping the task verbatim.`,
+    `Call the \`${role}\` tool now with these arguments, keeping the task verbatim. Resolve ambiguity internally; do not ask routine questions.`,
     JSON.stringify(args),
-    `One ${role} head orchestrator will control every worker and verifier subagent. The tool returns at once, so tell the user only what was dispatched and end this turn.`,
-    "When the completion arrives, confirm the material claims in the workspace, then reply only with the answer to the original request. Leave out the process, who was right or wrong, mistakes, confidence language, and the verification narrative.",
+    `The ${role} pipeline controls every worker and verifier. ${WAIT_FOR_ORCHESTRA}`,
     `Verification mode: ${mode}.`,
   ].join("\n");
 }
@@ -213,15 +211,15 @@ export default Plugin.define({
         maxVerificationRounds: pluginCfg.maxExtraVerificationRounds + 1,
         ...(modelOverride ? { modelOverride } : {}),
       });
-      if (!result.blocked) return { status: "verified", detail: "" };
+      if (!result.blocked) return { status: "verified", answer: result.answer };
       return {
         status: "blocked",
         detail: result.blockers.join("; "),
       };
     };
 
-    const dispatched = (role: string, runID: string) => ({
-      content: `Dispatched ${runID}. One ${role} head orchestrator owns all worker and verifier subagents. Tell the user only what was dispatched, then end this turn.`,
+    const dispatched = (runID: string) => ({
+      content: `${runID} is pending. ${WAIT_FOR_ORCHESTRA}`,
     });
 
     const cmdReg = await ctx.command.transform((editor) => {
@@ -245,7 +243,7 @@ export default Plugin.define({
           };
           registerCoordinatorSession(sessionID, "boost", {
             directive: parsed.task
-              ? dispatchDirective("boost", baseArgs, verificationMode(parsed.mode), false)
+              ? dispatchDirective("boost", baseArgs, verificationMode(parsed.mode))
               : EMPTY_TASK_DIRECTIVE.boost,
           });
           await ctx.session.prompt({
@@ -281,7 +279,7 @@ export default Plugin.define({
           };
           registerCoordinatorSession(sessionID, "teamwork", {
             directive: parsed.task
-              ? dispatchDirective("teamwork", baseArgs, verificationMode(parsed.mode), !parsed.skipInterview)
+              ? dispatchDirective("teamwork", baseArgs, verificationMode(parsed.mode))
               : EMPTY_TASK_DIRECTIVE.teamwork,
           });
           await ctx.session.prompt({
@@ -317,7 +315,7 @@ export default Plugin.define({
           };
           registerCoordinatorSession(sessionID, "swarm", {
             directive: parsed.task
-              ? dispatchDirective("swarm", baseArgs, "generic", false)
+              ? dispatchDirective("swarm", baseArgs, "generic")
               : EMPTY_TASK_DIRECTIVE.swarm,
           });
           await ctx.session.prompt({
@@ -373,6 +371,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async (rawInput, context) => {
+          if (hasPendingRun(context.sessionID)) return { content: WAIT_FOR_ORCHESTRA };
           const input = rawInput as {
             task: string;
             additionalContext?: string;
@@ -416,7 +415,7 @@ export default Plugin.define({
               ),
           });
           unregisterCoordinatorSession(context.sessionID);
-          return dispatched("boost", runID);
+          return dispatched(runID);
         },
       });
 
@@ -467,6 +466,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async (rawInput, context) => {
+          if (hasPendingRun(context.sessionID)) return { content: WAIT_FOR_ORCHESTRA };
           const input = rawInput as {
             task: string;
             additionalContext?: string;
@@ -511,7 +511,7 @@ export default Plugin.define({
               ),
           });
           unregisterCoordinatorSession(context.sessionID);
-          return dispatched("teamwork", runID);
+          return dispatched(runID);
         },
       });
 
@@ -555,6 +555,7 @@ export default Plugin.define({
           additionalProperties: false,
         },
         execute: async (rawInput, context) => {
+          if (hasPendingRun(context.sessionID)) return { content: WAIT_FOR_ORCHESTRA };
           const input = rawInput as {
             task: string;
             additionalContext?: string;
@@ -591,7 +592,7 @@ export default Plugin.define({
               runVerifier(context.sessionID, input.task, report, "generic", modelOverride),
           });
           unregisterCoordinatorSession(context.sessionID);
-          return dispatched("swarm", runID);
+          return dispatched(runID);
         },
       });
 

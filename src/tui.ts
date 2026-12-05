@@ -29,14 +29,15 @@ function fit(text: string, width: number): string {
   return `${prefix.trimEnd()}...`;
 }
 
-function visibleWorkers(sessions: Sessions, parentID: string): string[] {
+function visibleWorkers(sessions: Sessions, parentID: string, clearedAt: number): string[] {
   const workers = [...new Set(sessions.family(parentID))]
     .map((id) => sessions.get(id))
     .filter((session): session is Session =>
       session?.parentID === parentID && BOOST_WORKER.test(session.title ?? ""))
     .sort((a, b) => b.time.updated - a.time.updated);
   const running = workers.filter((session) => sessions.status(session.id) === "running");
-  const idle = workers.filter((session) => sessions.status(session.id) === "idle");
+  const idle = workers.filter((session) => sessions.status(session.id) === "idle" &&
+    (!session.outcome || session.time.updated > clearedAt));
   return [...running, ...idle.slice(0, Math.max(0, MAX_WORKERS - running.length))].map((session) => session.id);
 }
 
@@ -129,10 +130,32 @@ function isCompleted(sessions: Sessions, id: string): boolean {
 export default Plugin.define({
   id: "opencode.orchestra.sidebar",
   setup(ctx) {
+    const [history, updateHistory] = ctx.storage.store("boost-history", {
+      initial: { clearedAt: {} as Record<string, number> },
+    });
+    ctx.keymap.layer(() => ({
+      mode: "global",
+      commands: [{
+        id: "opencode.orchestra.clear-history",
+        title: "Clear Boost sidebar history",
+        group: "Session",
+        slash: { name: "boost-clear-history" },
+        palette: true,
+        enabled: () => ctx.ui.router.current().type === "session",
+        async run() {
+          const route = ctx.ui.router.current();
+          if (route.type !== "session") return;
+          const clearedAt = Date.now();
+          await updateHistory((draft) => { draft.clearedAt[route.sessionID] = clearedAt; });
+        },
+      }],
+    }));
     return ctx.ui.slot({
       append: "sidebar.content",
       render(input: SlotMap["sidebar.content"]) {
-        const workers = createMemo(() => visibleWorkers(ctx.data.session, input.sessionID));
+        const workers = createMemo(() => visibleWorkers(
+          ctx.data.session, input.sessionID, history.clearedAt[input.sessionID] ?? 0,
+        ));
         const completed = createMemo(() => workers().filter((id) => isCompleted(ctx.data.session, id)));
         const current = createMemo(() => workers().filter((id) => !isCompleted(ctx.data.session, id)));
         const [width, setWidth] = createSignal(24);

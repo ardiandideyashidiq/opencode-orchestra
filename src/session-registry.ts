@@ -51,6 +51,25 @@ const DEFAULT_COORDINATOR_MAX_INJECTIONS: Record<CoordinatorRole, number> = {
 const readOnlySessions = new Set<string>();
 const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
 const coordinatorSessions = new Map<string, CoordinatorSessionMeta>();
+const pendingRuns = new Map<string, Set<string>>();
+
+export const WAIT_FOR_ORCHESTRA =
+  "Wait for Orchestra's completion turn. Do not solve, investigate, edit, test, dispatch more agents, or give a preliminary answer. End this turn silently. Keep worker handoffs and verification internal.";
+export const ORCHESTRA_COMPLETION = "opencode.orchestra.completion";
+
+export function hasPendingRun(sessionID: string): boolean {
+  return pendingRuns.has(sessionID);
+}
+
+export function holdCoordinator(sessionID: string, runID: string): () => void {
+  const runs = pendingRuns.get(sessionID) ?? new Set<string>();
+  pendingRuns.set(sessionID, runs);
+  runs.add(runID);
+  return () => {
+    runs.delete(runID);
+    if (!runs.size && pendingRuns.get(sessionID) === runs) pendingRuns.delete(sessionID);
+  };
+}
 
 function isCoordinatorExpired(
   meta: CoordinatorSessionMeta,
@@ -131,6 +150,7 @@ export function isReadOnlySession(sessionID: string): boolean {
 }
 
 export function resetSessionRegistry(): void {
+  pendingRuns.clear();
   readOnlySessions.clear();
   swarmWorkerSessions.clear();
   coordinatorSessions.clear();
@@ -197,6 +217,7 @@ export function advanceSwarmWorkerOnOwnPost(
 
 export interface ContextHookEventLike {
   readonly sessionID: string;
+  readonly messages?: ReadonlyArray<{ role: string; metadata?: Record<string, unknown> }>;
   system: Array<{ type: string; text?: string }>;
   tools: Record<string, unknown>;
 }
@@ -211,6 +232,25 @@ export async function applyContextHook(
   storage?: PluginStorage,
   now = Date.now(),
 ): Promise<void> {
+  const messages = event.messages ?? [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role !== "user") continue;
+    if (typeof message.metadata?.[ORCHESTRA_COMPLETION] === "string") {
+      for (const name of Object.keys(event.tools)) delete event.tools[name];
+      event.system.push({
+        type: "text",
+        text: "This is the Orchestra completion turn. Give only the result or actionable blocker from the verified handoff. Do not do the task again or narrate internal work.",
+      });
+      return;
+    }
+    break;
+  }
+  if (pendingRuns.has(event.sessionID)) {
+    for (const name of Object.keys(event.tools)) delete event.tools[name];
+    event.system.push({ type: "text", text: WAIT_FOR_ORCHESTRA });
+    return;
+  }
   if (readOnlySessions.has(event.sessionID)) {
     for (const toolName of READ_ONLY_STRIPPED_TOOLS) {
       if (toolName in event.tools) {
@@ -224,10 +264,15 @@ export async function applyContextHook(
     if (isCoordinatorExpired(coordinatorMeta, now)) {
       coordinatorSessions.delete(event.sessionID);
     } else {
+      if (coordinatorMeta.directive) {
+        for (const name of Object.keys(event.tools)) {
+          if (name !== coordinatorMeta.role) delete event.tools[name];
+        }
+      }
       coordinatorMeta.injections += 1;
       event.system.push({
         type: "text",
-         text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] Delegate to the \`${coordinatorMeta.role}\` tool. Once dispatched, tell the user what is running and end this turn without waiting. When a completion arrives, distrust its claims and verify against primary evidence before reporting.`,
+        text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] Delegate to the \`${coordinatorMeta.role}\` tool. ${WAIT_FOR_ORCHESTRA}`,
       });
       if (coordinatorMeta.injections >= coordinatorMeta.maxInjections) {
         coordinatorSessions.delete(event.sessionID);
