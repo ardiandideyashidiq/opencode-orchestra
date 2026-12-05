@@ -18,10 +18,10 @@ Plugin OpenCode (`/boost`, `/teamwork`, `/swarm` slash commands + `boost`, `team
 
 ## Instalasi di OpenCode
 
-Pasang langsung dari GitHub tanpa clone manual (OpenCode yang mengambil repositorinya; `dist/` sudah termasuk di repo, script `prepare` hanya sebagai cadangan):
+Pasang dari npm tanpa clone manual:
 
 ```sh
-opencode plugin add github:ardiandideyashidiq/opencode-orchestra#main
+opencode plugin add opencode-orchestra@latest
 ```
 
 Atau tambahkan ke `opencode.jsonc` proyek / `~/.config/opencode/opencode.jsonc`:
@@ -29,7 +29,7 @@ Atau tambahkan ke `opencode.jsonc` proyek / `~/.config/opencode/opencode.jsonc`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["github:ardiandideyashidiq/opencode-orchestra#main"]
+  "plugins": ["opencode-orchestra@latest"]
 }
 ```
 
@@ -40,7 +40,7 @@ Dengan opsi konfigurasi:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "github:ardiandideyashidiq/opencode-orchestra#main",
+      "package": "opencode-orchestra@latest",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -51,7 +51,7 @@ Dengan opsi konfigurasi:
 }
 ```
 
-Gunakan `#main` agar `opencode plugin update` bisa menarik commit terbaru. Untuk versi tetap, ganti dengan tag rilis atau hash commit lengkap. Cek status dengan `opencode plugin list` / `opencode plugin check`.
+`@latest` mengikuti rilis terbaru lewat `opencode plugin update`; gunakan nomor versi tetap (mis. `@1.0.0`) untuk mem-pin. Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
 Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build`, dan arahkan config ke `"package": "./"` seperti di `opencode.jsonc` repo ini.
 

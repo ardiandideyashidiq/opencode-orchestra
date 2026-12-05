@@ -7,7 +7,7 @@ Model-agnostic OpenCode V2 (`@opencode/plugin`) plugin implementing `/boost`, `/
 - Runtime/toolchain: **Bun** + **TypeScript** (`"type": "module"`, `NodeNext` resolution).
 - `bun install` — install `@opencode/plugin` and dev dependencies.
 - `bun run typecheck` — `tsc --noEmit`.
-- `bun run build` — compile `src/` into `dist/`. Always rebuild after editing `src/` so `opencode.jsonc` (`"./"`) and Git-based installs (`github:...#main`) load fresh JS. `dist/` is committed because package managers may block the `prepare` script on Git dependencies; commit the rebuilt output too.
+- `bun run build` — compile `src/` into `dist/`. Always rebuild after editing `src/` so `opencode.jsonc` (`"./"`) loads fresh JS; `prepublishOnly` rebuilds before `bun publish`.
 - `bun test` — run all unit/contract tests in `tests/` (fast, offline, no live LLM calls).
 
 ## Layout & entrypoints

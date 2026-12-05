@@ -2,10 +2,10 @@
 
 ## 1. Instalasi di `opencode.jsonc`
 
-Pasang langsung dari GitHub tanpa clone manual—OpenCode yang mengambil repositorinya; `dist/` sudah termasuk di repo, script `prepare` hanya sebagai cadangan:
+Pasang dari npm tanpa clone manual:
 
 ```sh
-opencode plugin add github:ardiandideyashidiq/opencode-orchestra#main
+opencode plugin add opencode-orchestra@latest
 ```
 
 Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
@@ -13,7 +13,7 @@ Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/openc
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["github:ardiandideyashidiq/opencode-orchestra#main"]
+  "plugins": ["opencode-orchestra@latest"]
 }
 ```
 
@@ -24,7 +24,7 @@ Dengan opsi konfigurasi lengkap:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "github:ardiandideyashidiq/opencode-orchestra#main",
+      "package": "opencode-orchestra@latest",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -41,7 +41,7 @@ Dengan opsi konfigurasi lengkap:
 }
 ```
 
-Gunakan `#main` agar `opencode plugin update` bisa menarik commit terbaru; ganti dengan tag rilis atau hash commit lengkap untuk versi tetap. Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build` dan pakai `"package": "./"` seperti `opencode.jsonc` di repo ini. Cek status dengan `opencode plugin list` / `opencode plugin check`.
+`@latest` mengikuti rilis terbaru lewat `opencode plugin update`; gunakan versi tetap (mis. `@1.0.0`) untuk mem-pin. Untuk pengembangan lokal, clone repo lalu jalankan `bun install && bun run build` dan pakai `"package": "./"` seperti `opencode.jsonc` di repo ini. Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
 ### Tabel Opsi Plugin
 
