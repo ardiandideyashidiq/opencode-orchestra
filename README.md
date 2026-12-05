@@ -13,7 +13,7 @@ Plugin OpenCode V2 (`@opencode/plugin`) yang menyediakan tiga *pipeline* orkestr
 ## Instalasi
 
 ```sh
-opencode plugin add opencode-orchestra@1.0.0
+opencode plugin add opencode-orchestra@1.1.0
 ```
 
 Atau tambahkan ke `opencode.jsonc` proyek / `~/.config/opencode/opencode.jsonc`:
@@ -21,7 +21,7 @@ Atau tambahkan ke `opencode.jsonc` proyek / `~/.config/opencode/opencode.jsonc`:
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-orchestra@1.0.0"]
+  "plugins": ["opencode-orchestra@1.1.0"]
 }
 ```
 

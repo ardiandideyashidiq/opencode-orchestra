@@ -9,7 +9,7 @@
 ## Daftar Isi
 
 - [Arsitektur & Cara Kerja](architecture.md) — Penjelasan alur `/boost`, `/teamwork`, dan `/swarm`, desain model-agnostic, serta struktur kode sumber.
-- [Konfigurasi & Penggunaan](configuration.md) — Instalasi paket npm `opencode-orchestra@1.0.0`, seluruh opsi konfigurasi (di `opencode.jsonc` milik sendiri), flag slash command, serta skema tool.
+- [Konfigurasi & Penggunaan](configuration.md) — Instalasi paket npm `opencode-orchestra@1.1.0`, seluruh opsi konfigurasi (di `opencode.jsonc` milik sendiri), flag slash command, serta skema tool.
 - [Catatan Reverse Engineering](reverse-engineering.md) — Metodologi RE pada binary `agy`, ekstraksi prompt `owl`/`DeepCoder`/`DeepInvestigator`, dan adaptasinya ke OpenCode V2.
 
 ## Kontribusi & Pengembangan Lokal
