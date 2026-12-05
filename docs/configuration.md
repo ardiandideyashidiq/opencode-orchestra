@@ -103,7 +103,7 @@ Agen OpenCode juga dapat memanggil langsung tool berikut:
 ## 4. Alur Dispatch dan Verifikasi
 
 1. Slash command menampilkan pesan pengguna apa adanya. Direktif orchestrator masuk ke context model, bukan ke percakapan.
-2. Tool mengembalikan konfirmasi dispatch segera. Satu head orchestrator mengendalikan seluruh worker dan verifier.
+2. Satu pipeline mengendalikan seluruh worker dan verifier. Sesi utama tidak menyelesaikan tugas sendiri dan menunggu hasil tanpa mengirim laporan progres.
 3. Setelah pipeline selesai, verifier subagent independen memeriksa klaim terhadap workspace. Untuk kerja coding ia menjalankan build atau test yang relevan.
-4. Hanya jawaban `STATUS: PASS` yang dinggap verified. Jika verifier terblokir atau tidak konklusif setelah percobaan terbatas, completion menyebut blocker konkret, bukan melaporkan laporan worker sebagai hasil.
-5. Sesi utama memeriksa klaim yang material dan menjawab hanya pertanyaan pengguna, tanpa narasi proses atau siapa yang benar.
+4. Hanya jawaban `STATUS: PASS` yang diteruskan sebagai hasil. Jika verifikasi terblokir atau tidak konklusif, sesi utama menyampaikan kendala yang perlu ditangani.
+5. Laporan worker dan percakapan internal tidak diceritakan ulang kepada pengguna.

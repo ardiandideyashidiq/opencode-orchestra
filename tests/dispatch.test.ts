@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { dispatchBackground, completionMessage } from "../src/dispatch.js";
-import { applyContextHook, registerCoordinatorSession, resetSessionRegistry } from "../src/session-registry.js";
+import { applyContextHook, ORCHESTRA_COMPLETION, registerCoordinatorSession, resetSessionRegistry } from "../src/session-registry.js";
 import { buildEvidenceVerificationPrompt, parseVerificationOutput, verifyReportAutomatically } from "../src/verify.js";
 
 describe("verification output", () => {
@@ -85,46 +85,64 @@ describe("verifyReportAutomatically", () => {
 
 describe("dispatch", () => {
   test("completion reruns verification before resuming the main session", async () => {
-    const seen: string[] = [];
-    let verifyCalls = 0;
+    const verificationStarted = Promise.withResolvers<void>();
+    const verified = Promise.withResolvers<{ status: "verified"; answer: string }>();
+    const completed = Promise.withResolvers<string>();
     const id = dispatchBackground({
-      session: { async synthetic(input) { seen.push(input.text); } },
+      session: { async synthetic(input) { completed.resolve(input.text); } },
       sessionID: "s", role: "boost", task: "Fix drain",
       run: async () => "worker report",
-      verify: async () => {
-        verifyCalls++;
-        return { status: "verified", detail: "" };
+      verify: async (report) => {
+        expect(report).toBe("worker report");
+        verificationStarted.resolve();
+        return verified.promise;
       },
     });
     expect(id).toStartWith("boost-");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(verifyCalls).toBe(1);
-    expect(seen[0]).toContain("FINAL EVIDENCE CHECK");
-    expect(seen[0]).toContain("Omit any account of the process");
-    expect(seen[0]).toContain("<untrusted_worker_report>");
+    await verificationStarted.promise;
+    const event = { sessionID: "s", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, shell: {}, subagent: {} } };
+    await applyContextHook(event);
+    expect(event.tools).toEqual({});
+    expect(event.system[0].text).toContain("End this turn silently");
+
+    verified.resolve({ status: "verified", answer: "Drain fixed." });
+    const text = await completed.promise;
+    expect(text).toContain("Drain fixed.");
+    expect(text).not.toContain("worker report");
+    expect(text).toContain("Do not mention worker names");
+    const finalTurn = {
+      sessionID: "s", system: [], tools: { shell: {} },
+      messages: [{ role: "user", metadata: { [ORCHESTRA_COMPLETION]: id } }],
+    };
+    await applyContextHook(finalTurn);
+    expect(finalTurn.tools).toEqual({});
+    const resumed = { sessionID: "s", system: [], tools: { read: {} } };
+    await applyContextHook(resumed);
+    expect(resumed.tools).toEqual({ read: {} });
   });
 
   test("dispatch returns without waiting for the run", () => {
     const id = dispatchBackground({
       session: { async synthetic() {} },
-      sessionID: "s", role: "swarm", task: "t",
+      sessionID: "pending-swarm", role: "swarm", task: "t",
       run: () => new Promise(() => {}),
-      verify: async () => ({ status: "verified", detail: "" }),
+      verify: async () => ({ status: "verified", answer: "done" }),
     });
     expect(id).toStartWith("swarm-");
   });
 
   test("blocked verification reports the blocker, never a verified answer", () => {
-    const text = completionMessage("swarm", "swarm-1", "t", "report", { status: "blocked", detail: "device offline" });
-    expect(text).toContain("Bounded by a blocker");
+    const text = completionMessage("swarm", "swarm-1", "t", { status: "blocked", detail: "device offline" });
+    expect(text).toContain("No verified result");
     expect(text).toContain("device offline");
   });
 
   test("coordinator directive drives the head dispatch", async () => {
     registerCoordinatorSession("s3", "boost", { directive: "Call boost now." });
-    const event = { sessionID: "s3", system: [] as Array<{ type: string; text?: string }>, tools: {} };
+    const event = { sessionID: "s3", system: [] as Array<{ type: string; text?: string }>, tools: { boost: {}, shell: {}, subagent: {} } };
     await applyContextHook(event);
     expect(event.system[0].text).toContain("Call boost now");
+    expect(event.tools).toEqual({ boost: {} });
     resetSessionRegistry();
   });
 });
