@@ -2,10 +2,10 @@
 
 ## 1. Instalasi di `opencode.jsonc`
 
-Pasang rilis `opencode-orchestra@1.1.0` dari npm tanpa clone manual:
+Pasang rilis terbaru `opencode-orchestra@latest` dari npm tanpa clone manual:
 
 ```sh
-opencode plugin add opencode-orchestra@1.1.0
+opencode plugin add opencode-orchestra@latest
 ```
 
 Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
@@ -13,7 +13,7 @@ Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/openc
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-orchestra@1.1.0"]
+  "plugins": ["opencode-orchestra@latest"]
 }
 ```
 
@@ -24,7 +24,7 @@ Dengan opsi konfigurasi lengkap:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "opencode-orchestra@1.1.0",
+      "package": "opencode-orchestra@latest",
       "options": {
         "defaultMode": "auto",
         "improvementRounds": 1,
@@ -41,7 +41,7 @@ Dengan opsi konfigurasi lengkap:
 }
 ```
 
-`opencode-orchestra@1.1.0` mem-pin ke rilis npm saat ini (versi sesuai `package.json`); gunakan `@latest` untuk mengikuti rilis terbaru lewat `opencode plugin update`. Catatan pengembangan (bukan instalasi pengguna): clone repo, jalankan `bun install && bun run build`, lalu tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm). Cek status dengan `opencode plugin list` / `opencode plugin check`.
+Gunakan `opencode plugin update` untuk memperbarui `opencode-orchestra@latest` ke rilis terbaru (atau pin ke versi spesifik seperti `opencode-orchestra@1.1.0` bila perlu). Catatan pengembangan (bukan instalasi pengguna): clone repo, jalankan `bun install && bun run build`, lalu tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm). Cek status dengan `opencode plugin list` / `opencode plugin check`.
 
 ### Tabel Opsi Plugin
 
