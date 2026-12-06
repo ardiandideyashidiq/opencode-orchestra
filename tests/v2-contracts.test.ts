@@ -1,11 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { checkPeerWait, parseMentions, postToBoard, type PluginStorage } from "../src/board.js";
 import { extractConversationContext } from "../src/context.js";
-import { completionMessage, createRunRegistry } from "../src/dispatch.js";
+import { completionMessage, createRunRegistry, dispatchBackground } from "../src/dispatch.js";
+import plugin from "../src/index.js";
 import { parseBoostArgs, parseTeamworkClassifierDecision } from "../src/parser.js";
-import { isReadOnlyBlockedTool } from "../src/session-registry.js";
+import {
+  applyContextHook,
+  applyIdleParkGuardHook,
+  isReadOnlyBlockedTool,
+  registerSwarmWorkerSession,
+  resetSessionRegistry,
+} from "../src/session-registry.js";
 import { createSwarmControlPlane } from "../src/swarm-control.js";
-import { parseVerificationOutput } from "../src/verify.js";
+import { parseVerificationOutput, verifyReportAutomatically } from "../src/verify.js";
 
 function createMemoryStorage(): PluginStorage {
   const map = new Map<string, unknown>();
@@ -22,7 +29,25 @@ function createMemoryStorage(): PluginStorage {
   };
 }
 
+function deferred<T = void>(): {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+} {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 describe("V2 Contracts", () => {
+  afterEach(() => {
+    resetSessionRegistry();
+  });
+
   test("board @mention routing does not broadcast targeted mentions to unrelated workers", async () => {
     const storage = createMemoryStorage();
     await postToBoard(storage, "b1", {
@@ -39,13 +64,15 @@ describe("V2 Contracts", () => {
   });
 
   test("parseVerificationOutput does not truncate ANSWER on NOTE:/HTTP:/TODO: lines", () => {
-    const parsed = parseVerificationOutput([
-      "STATUS: PASS",
-      "ANSWER: Fixed the endpoint.",
-      "NOTE: Cache header is preserved.",
-      "HTTP: 200 OK",
-      "CLAIMS: endpoint | verified | curl test",
-    ].join("\n"));
+    const parsed = parseVerificationOutput(
+      [
+        "STATUS: PASS",
+        "ANSWER: Fixed the endpoint.",
+        "NOTE: Cache header is preserved.",
+        "HTTP: 200 OK",
+        "CLAIMS: endpoint | verified | curl test",
+      ].join("\n"),
+    );
 
     expect(parsed.status).toBe("PASS");
     expect(parsed.answer).toContain("Fixed the endpoint.");
@@ -91,38 +118,70 @@ describe("V2 Contracts", () => {
     expect(verified).toContain("42 is the verified answer.");
   });
 
-  test("RunRegistry tracks progress and cancels active runs", () => {
+  test("RunRegistry + dispatchBackground cancels live run without delivering completion", async () => {
     const reg = createRunRegistry();
-    const controller = new AbortController();
-    reg.register({
-      runID: "boost-1",
+    const synthetics: string[] = [];
+    const runStarted = deferred<void>();
+    let observedAbort = false;
+
+    const runID = dispatchBackground({
+      session: {
+        async synthetic(input) {
+          synthetics.push(input.text);
+        },
+      },
+      sessionID: "s-cancel",
       role: "boost",
-      sessionID: "s1",
-      task: "test",
-      status: "running",
-      progress: "started",
-      startedAt: Date.now(),
-      updatedAt: Date.now(),
-      controller,
+      task: "long task",
+      registry: reg,
+      run: async ({ signal, onProgress }) => {
+        onProgress("working");
+        runStarted.resolve();
+        await new Promise<void>((_, reject) => {
+          signal.addEventListener("abort", () => {
+            observedAbort = true;
+            reject(new Error("aborted"));
+          });
+        });
+        return "unreachable";
+      },
+      verify: async () => ({ status: "verified", detail: "" }),
     });
-    reg.updateProgress("boost-1", "phase 2");
-    expect(reg.get("boost-1")?.progress).toBe("phase 2");
-    expect(reg.cancel("boost-1")).toBe(true);
-    expect(controller.signal.aborted).toBe(true);
-    expect(reg.get("boost-1")?.status).toBe("cancelled");
+
+    await runStarted.promise;
+    expect(reg.get(runID)?.progress).toBe("working");
+    expect(reg.cancel(runID)).toBe(true);
+    await Promise.resolve();
+    expect(observedAbort).toBe(true);
+    expect(reg.get(runID)?.status).toBe("cancelled");
+    expect(synthetics).toHaveLength(0);
   });
 
-  test("SwarmControlPlane spawns workers and wakes waiting workers on @mention", async () => {
+  test("SwarmControlPlane spawns, rejects duplicates, wakes waiting worker on @mention, and kills cleanly", async () => {
     const storage = createMemoryStorage();
     const synthetics: Array<{ sessionID: string; text: string; resume?: boolean }> = [];
+    const interrupted: string[] = [];
     let counter = 0;
+
+    const initialParked = deferred<void>();
+    const mentionHandled = deferred<void>();
+    let waitCalls = 0;
+
     const control = createSwarmControlPlane(
       {
         async create() {
           return { id: `child-${++counter}` };
         },
         async prompt() {},
-        async wait() {},
+        async wait() {
+          waitCalls++;
+          if (waitCalls === 1) {
+            queueMicrotask(() => initialParked.resolve());
+          }
+        },
+        async interrupt({ sessionID }) {
+          interrupted.push(sessionID);
+        },
         async context() {
           return [];
         },
@@ -131,6 +190,7 @@ describe("V2 Contracts", () => {
         },
         async synthetic(input) {
           synthetics.push(input);
+          mentionHandled.resolve();
         },
       },
       storage,
@@ -142,8 +202,18 @@ describe("V2 Contracts", () => {
       name: "backend",
       brief: "Audit auth",
     });
-    // Wait a tick for initial turn to park in waiting state
-    await new Promise((r) => setTimeout(r, 10));
+
+    await expect(
+      control.spawn({
+        parentSessionID: "parent-1",
+        boardId: "b-reactive",
+        name: "backend",
+        brief: "Duplicate",
+      }),
+    ).rejects.toThrow(/already exists/i);
+
+    await initialParked.promise;
+    await Promise.resolve();
     expect((await control.status("b-reactive")).members[0]?.status).toBe("waiting");
 
     const post = await postToBoard(storage, "b-reactive", {
@@ -152,8 +222,185 @@ describe("V2 Contracts", () => {
     });
     const woken = await control.notifyMentions("b-reactive", post);
     expect(woken).toEqual(["backend"]);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(synthetics.some((s) => s.sessionID === member.sessionID && s.resume === true)).toBe(true);
+    await mentionHandled.promise;
+
+    expect(synthetics).toHaveLength(1);
+    expect(synthetics[0].sessionID).toBe(member.sessionID);
+    expect(synthetics[0].resume).toBe(true);
+    expect(synthetics[0].text).toContain("token expiry");
+
+    expect(await control.kill("b-reactive", "backend")).toBe(true);
+    expect(interrupted).toContain(member.sessionID);
+    expect((await control.status("b-reactive")).members[0]?.status).toBe("killed");
+    await control.killAll();
+  });
+
+  test("applyIdleParkGuardHook prevents concurrent duplicate wakeups and preserves lastSeenSeq on synthetic failure", async () => {
+    const storage = createMemoryStorage();
+    registerSwarmWorkerSession("sess-w2", "b-idle", "worker-2", 0);
+    await postToBoard(storage, "b-idle", {
+      author: "worker-1",
+      to: "worker-2",
+      message: "Check race condition",
+    });
+
+    // 1. Failed synthetic must NOT advance lastSeenSeq
+    const failed = await applyIdleParkGuardHook(
+      { sessionID: "sess-w2" },
+      storage,
+      {
+        async synthetic() {
+          throw new Error("transient synthetic failure");
+        },
+      },
+    );
+    expect(failed).toBe(false);
+
+    // 2. Concurrent overlapping idle calls must only fire synthetic ONCE
+    let syntheticCalls = 0;
+    const gate = deferred<void>();
+    const dispatcher = {
+      async synthetic() {
+        syntheticCalls++;
+        await gate.promise;
+      },
+    };
+    const p1 = applyIdleParkGuardHook({ sessionID: "sess-w2" }, storage, dispatcher);
+    const p2 = applyIdleParkGuardHook({ sessionID: "sess-w2" }, storage, dispatcher);
+    gate.resolve();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect([r1, r2].filter(Boolean)).toHaveLength(1);
+    expect(syntheticCalls).toBe(1);
+  });
+
+  test("verifyReportAutomatically enforces read-only on non-coder modes and supports multi-round recheck + abort", async () => {
+    let toolsSeenInInvestigate: Record<string, unknown> = {};
+    let round = 0;
+    const fakeClient: any = {
+      async create() {
+        return { id: `v-${++round}` };
+      },
+      async prompt({ sessionID }: { sessionID: string }) {
+        const evt = {
+          sessionID,
+          system: [],
+          tools: { read_file: {}, write_file: {}, Bash: {}, boost: {} },
+        };
+        await applyContextHook(evt);
+        toolsSeenInInvestigate = evt.tools;
+      },
+      async wait() {},
+      async context() {
+        const text =
+          round === 1
+            ? "Inconclusive first pass"
+            : "STATUS: PASS\nANSWER: Verified on round 2";
+        return [{ type: "assistant", content: [{ type: "text", text }] }];
+      },
+      async generate() {
+        return { text: "" };
+      },
+    };
+
+    const res = await verifyReportAutomatically(fakeClient, {
+      sessionID: "parent-v",
+      task: "Check docs",
+      report: "Draft report",
+      mode: "investigate",
+      maxVerificationRounds: 2,
+    });
+    expect(res.blocked).toBe(false);
+    expect(res.answer).toBe("Verified on round 2");
+    expect(res.verifierSessionIDs).toEqual(["v-1", "v-2"]);
+    expect(Object.keys(toolsSeenInInvestigate)).toEqual(["read_file"]);
+
+    // AbortSignal stops verification before creating a child session
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      verifyReportAutomatically(fakeClient, {
+        sessionID: "parent-v",
+        task: "Check docs",
+        report: "Draft",
+        mode: "investigate",
+        signal: controller.signal,
+      }),
+    ).rejects.toThrow(/aborted/i);
+  });
+
+  test("direct /boost slash command runs end-to-end and delivers <verified_answer> via synthetic", async () => {
+    const storage = createMemoryStorage();
+    const commands = new Map<string, { execute: (input: any) => Promise<void> }>();
+    const synthetics: Array<{ sessionID: string; text: string; resume: boolean }> = [];
+    const finalDelivered = deferred<void>();
+    let childCounter = 0;
+
+    const fakeCtx: any = {
+      options: { improvementRounds: 0 },
+      location: { directory: "/tmp/proj" },
+      storage,
+      session: {
+        async get() {
+          return { model: { providerID: "test", id: "m1" } };
+        },
+        async create() {
+          return { id: `c-${++childCounter}` };
+        },
+        async prompt() {},
+        async wait() {},
+        async context({ sessionID }: { sessionID: string }) {
+          // Last child is Boost Final Verifier
+          const text =
+            sessionID === "c-1"
+              ? "L0 investigation findings"
+              : sessionID === "c-2"
+                ? "VERDICT: PASS\nAll verified."
+                : "STATUS: PASS\nANSWER: Root cause is stale cache.";
+          return [{ type: "assistant", content: [{ type: "text", text }] }];
+        },
+        async generate() {
+          return { text: "investigate" };
+        },
+        async synthetic(input: { sessionID: string; text: string; resume: boolean }) {
+          synthetics.push(input);
+          if (input.resume) finalDelivered.resolve();
+          return {};
+        },
+      },
+      command: {
+        async transform(cb: (editor: any) => void) {
+          cb({
+            add(def: { name: string; execute: (input: any) => Promise<void> }) {
+              commands.set(def.name, def);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+      },
+      tool: {
+        async transform() {
+          return { dispose: async () => {} };
+        },
+      },
+    };
+
+    const cleanup = await plugin.setup(fakeCtx);
+    try {
+      await commands.get("boost")!.execute({
+        sessionID: "parent-e2e",
+        prompt: { text: "--investigate Why is cache stale?" },
+        delivery: "steer",
+      });
+      await finalDelivered.promise;
+
+      expect(synthetics[0].resume).toBe(false);
+      expect(synthetics[0].text).toContain("Dispatched boost-");
+      const finalMsg = synthetics.find((s) => s.resume === true);
+      expect(finalMsg?.text).toContain("<verified_answer>");
+      expect(finalMsg?.text).toContain("Root cause is stale cache.");
+    } finally {
+      await cleanup?.();
+    }
   });
 
   test("extractConversationContext scans past tool-heavy messages without starving", async () => {

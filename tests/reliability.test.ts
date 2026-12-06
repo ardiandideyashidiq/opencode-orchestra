@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { postToBoard, readBoard, type PluginStorage } from "../src/board.js";
 import plugin from "../src/index.js";
 import { runIsolatedWorker, type BoostSessionClient } from "../src/pipeline.js";
@@ -337,7 +337,8 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       },
     };
 
-    await plugin.setup(fakeCtx);
+    const cleanup = await plugin.setup(fakeCtx);
+    try {
 
     expect([...commands.keys()].sort()).toEqual(["boost", "swarm", "teamwork"]);
     expect([...tools.keys()].sort()).toEqual([
@@ -409,6 +410,9 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       {},
     );
     expect(readDelta.content).toBe("(no new posts on board)");
+    } finally {
+      await cleanup?.();
+    }
 
     // Empty-task command usage prompts
     const prevCount = prompted.length;

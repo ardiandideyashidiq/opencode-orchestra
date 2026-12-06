@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { dispatchBackground, completionMessage } from "../src/dispatch.js";
 import { applyContextHook, registerCoordinatorSession, resetSessionRegistry } from "../src/session-registry.js";
 import { buildEvidenceVerificationPrompt, parseVerificationOutput, verifyReportAutomatically } from "../src/verify.js";
@@ -63,14 +63,16 @@ describe("verifyReportAutomatically", () => {
     expect(result.answer).toBe("42");
   });
 
-  test("rechecks then reports a blocker", async () => {
+  test("rechecks on indefinite round 1 then reports a blocker on round 2", async () => {
     const result = await verifyReportAutomatically(
       client([
+        "Need more evidence before deciding.",
         "STATUS: BLOCKED\nBLOCKERS: evidence missing",
       ]),
       { sessionID: "s", task: "t", report: "r", mode: "generic", maxVerificationRounds: 2 },
     );
     expect(result.blocked).toBe(true);
+    expect(result.verifierSessionIDs).toHaveLength(2);
     expect(result.blockers).toEqual(["evidence missing"]);
   });
 
@@ -84,11 +86,24 @@ describe("verifyReportAutomatically", () => {
 });
 
 describe("dispatch", () => {
+  afterEach(() => {
+    resetSessionRegistry();
+  });
+
   test("completion reruns verification before resuming the main session", async () => {
     const seen: string[] = [];
     let verifyCalls = 0;
+    let resolveSynthetic!: () => void;
+    const syntheticCalled = new Promise<void>((resolve) => {
+      resolveSynthetic = resolve;
+    });
     const id = dispatchBackground({
-      session: { async synthetic(input) { seen.push(input.text); } },
+      session: {
+        async synthetic(input) {
+          seen.push(input.text);
+          resolveSynthetic();
+        },
+      },
       sessionID: "s", role: "boost", task: "Fix drain",
       run: async () => "worker report",
       verify: async () => {
@@ -97,7 +112,7 @@ describe("dispatch", () => {
       },
     });
     expect(id).toStartWith("boost-");
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await syntheticCalled;
     expect(verifyCalls).toBe(1);
     expect(seen[0]).toContain("FINAL EVIDENCE CHECK");
     expect(seen[0]).toContain("Omit any account of the process");
