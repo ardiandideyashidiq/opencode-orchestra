@@ -1,0 +1,216 @@
+import { getBoardHead, postToBoard, type BoardPost, type PluginStorage } from "./board.js";
+import type { ModelRef } from "./parser.js";
+import type { BoostSessionClient } from "./pipeline.js";
+import {
+  registerSwarmWorkerSession,
+  unregisterSwarmWorkerSession,
+} from "./session-registry.js";
+
+export type RosterMemberStatus = "working" | "waiting" | "killed";
+
+export interface SwarmRosterMember {
+  readonly boardId: string;
+  readonly name: string;
+  readonly sessionID: string;
+  readonly brief: string;
+  readonly model?: ModelRef;
+  readonly worktreeDirectory?: string;
+  status: RosterMemberStatus;
+  readonly createdAt: number;
+}
+
+export interface SwarmControlSessionClient extends BoostSessionClient {
+  synthetic(input: {
+    sessionID: string;
+    text: string;
+    resume?: boolean;
+  }): Promise<unknown>;
+}
+
+export interface SwarmSpawnInput {
+  parentSessionID: string;
+  boardId: string;
+  name: string;
+  brief: string;
+  modelOverride?: ModelRef;
+}
+
+export interface SwarmControlPlane {
+  spawn(input: SwarmSpawnInput): Promise<SwarmRosterMember>;
+  status(boardId: string): Promise<{
+    boardId: string;
+    members: SwarmRosterMember[];
+    latestSeq: number;
+    totalPosts: number;
+  }>;
+  kill(boardId: string, name: string): Promise<boolean>;
+  notifyMentions(boardId: string, post: BoardPost): Promise<string[]>;
+  killAll(): Promise<void>;
+}
+
+function normalizeName(name: string): string {
+  return name.trim().replace(/^@+/, "").toLowerCase();
+}
+
+export function createSwarmControlPlane(
+  sessionClient: SwarmControlSessionClient,
+  storage: PluginStorage,
+): SwarmControlPlane {
+  const boards = new Map<string, Map<string, SwarmRosterMember>>();
+
+  const getBoardMap = (boardId: string): Map<string, SwarmRosterMember> => {
+    let map = boards.get(boardId);
+    if (!map) {
+      map = new Map();
+      boards.set(boardId, map);
+    }
+    return map;
+  };
+
+  return {
+    async spawn(input) {
+      const normalized = normalizeName(input.name);
+      const roster = getBoardMap(input.boardId);
+      const existing = roster.get(normalized);
+      if (existing && existing.status !== "killed") {
+        throw new Error(
+          `Worker "${normalized}" already exists on board "${input.boardId}" (status=${existing.status}).`,
+        );
+      }
+
+      const parent = sessionClient.get
+        ? await sessionClient.get({ sessionID: input.parentSessionID }).catch(() => undefined)
+        : undefined;
+      const effectiveModel = input.modelOverride ?? parent?.model;
+
+      const child = await sessionClient.create({
+        parentID: input.parentSessionID,
+        title: `Swarm Worker (${normalized})`,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+      });
+
+      const post = await postToBoard(storage, input.boardId, {
+        author: "coordinator",
+        to: normalized,
+        message: `Assigned @${normalized}: ${input.brief}`,
+      });
+
+      const member: SwarmRosterMember = {
+        boardId: input.boardId,
+        name: normalized,
+        sessionID: child.id,
+        brief: input.brief,
+        model: effectiveModel,
+        status: "working",
+        createdAt: Date.now(),
+      };
+      roster.set(normalized, member);
+      registerSwarmWorkerSession(child.id, input.boardId, normalized, post.seq);
+
+      const promptText = [
+        `You are Swarm Worker **${normalized}** on shared board \`${input.boardId}\`.`,
+        `## Assignment\n${input.brief}`,
+        "",
+        "## Board Protocol",
+        `- Use \`swarm_board_post(boardId="${input.boardId}", author="${normalized}", message="...")\` to report progress, findings, or @mention peers.`,
+        `- Use \`swarm_board_read(boardId="${input.boardId}", workerId="${normalized}")\` to read peer updates.`,
+        "- When your current assignment is complete, post a concise summary to the board and stop (you will be woken automatically if @mentioned).",
+      ].join("\n");
+
+      void Promise.resolve()
+        .then(async () => {
+          await sessionClient.prompt({ sessionID: child.id, text: promptText });
+          await sessionClient.wait({ sessionID: child.id });
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (member.status === "working") {
+            member.status = "waiting";
+          }
+        });
+
+      return member;
+    },
+
+    async status(boardId) {
+      const roster = boards.get(boardId);
+      const head = await getBoardHead(storage, boardId);
+      return {
+        boardId,
+        members: roster ? Array.from(roster.values()) : [],
+        latestSeq: head.latestSeq,
+        totalPosts: head.totalPosts,
+      };
+    },
+
+    async kill(boardId, name) {
+      const normalized = normalizeName(name);
+      const roster = boards.get(boardId);
+      const member = roster?.get(normalized);
+      if (!member || member.status === "killed") return false;
+      member.status = "killed";
+      unregisterSwarmWorkerSession(member.sessionID);
+      await Promise.resolve(
+        sessionClient.interrupt?.({ sessionID: member.sessionID }),
+      ).catch(() => {});
+      await postToBoard(storage, boardId, {
+        author: "coordinator",
+        message: `Worker @${normalized} was stopped.`,
+      }).catch(() => {});
+      return true;
+    },
+
+    async notifyMentions(boardId, post) {
+      const roster = boards.get(boardId);
+      if (!roster || roster.size === 0) return [];
+      const authorNorm = normalizeName(post.author);
+      const targets = new Set<string>();
+      if (post.to) targets.add(normalizeName(post.to));
+      if (Array.isArray(post.mentions)) {
+        for (const m of post.mentions) targets.add(normalizeName(m));
+      }
+      if (targets.size === 0) return [];
+
+      const woken: string[] = [];
+      for (const member of roster.values()) {
+        if (member.status !== "waiting") continue;
+        if (member.name === authorNorm) continue;
+        if (!targets.has("all") && !targets.has(member.name)) continue;
+
+        member.status = "working";
+        woken.push(member.name);
+        void Promise.resolve()
+          .then(async () => {
+            await sessionClient.synthetic({
+              sessionID: member.sessionID,
+              resume: true,
+              text: `[Swarm Board @mention #${post.seq}] From @${post.author}${post.channel ? ` in #${post.channel}` : ""}:\n${post.message}\n\nRespond on board "${boardId}" if action is needed, then stop.`,
+            });
+            await sessionClient.wait({ sessionID: member.sessionID });
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (member.status === "working") {
+              member.status = "waiting";
+            }
+          });
+      }
+      return woken;
+    },
+
+    async killAll() {
+      for (const [boardId, roster] of boards.entries()) {
+        for (const member of roster.values()) {
+          if (member.status !== "killed") {
+            member.status = "killed";
+            unregisterSwarmWorkerSession(member.sessionID);
+            await Promise.resolve(
+              sessionClient.interrupt?.({ sessionID: member.sessionID }),
+            ).catch(() => {});
+          }
+        }
+        boards.delete(boardId);
+      }
+    },
+  };
+}

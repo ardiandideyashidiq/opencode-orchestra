@@ -348,6 +348,9 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       "swarm_board_head",
       "swarm_board_post",
       "swarm_board_read",
+      "swarm_kill",
+      "swarm_spawn",
+      "swarm_status",
       "swarm_wait_check",
       "teamwork",
     ]);

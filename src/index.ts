@@ -22,6 +22,7 @@ import {
 } from "./parser.js";
 import { runBoostPipeline, type BoostPipelineResult } from "./pipeline.js";
 import { runSwarmPipeline, type SwarmPipelineResult } from "./swarm.js";
+import { createSwarmControlPlane } from "./swarm-control.js";
 import {
   runTeamworkPipeline,
   type TeamworkPipelineResult,
@@ -199,6 +200,7 @@ export default Plugin.define({
     );
     const registrations: Array<{ readonly dispose: () => Promise<void> }> = [];
     const runRegistry = createRunRegistry();
+    const swarmControl = createSwarmControlPlane(ctx.session as any, ctx.storage);
 
     const formatModelSpec = (ref: ModelRef | undefined): string | undefined =>
       ref ? `${ref.providerID}/${ref.id}` : undefined;
@@ -821,8 +823,9 @@ export default Plugin.define({
             message: input.message,
           });
           advanceSwarmWorkerOnOwnPost(input.boardId, input.author, post.seq);
+          const woken = await swarmControl.notifyMentions(input.boardId, post);
           return {
-            content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}.`,
+            content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}${woken.length > 0 ? ` (woke: ${woken.map((w) => `@${w}`).join(", ")})` : ""}.`,
           };
         },
       });
@@ -963,6 +966,116 @@ export default Plugin.define({
         },
       });
       editor.add({
+        name: "swarm_spawn",
+        description:
+          "Spawn a persistent Swarm worker onto a shared board. The worker runs its brief, parks in waiting state, and wakes automatically when @mentioned on the board.",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "Shared Swarm board ID (reuse an existing boardId or create a new one).",
+            },
+            name: {
+              type: "string",
+              description: "Unique worker roster name (e.g. backend, verifier, ui).",
+            },
+            brief: {
+              type: "string",
+              description: "Clear assignment and definition of done for this worker.",
+            },
+            model: {
+              type: "string",
+              description: "Optional provider/model override.",
+            },
+          },
+          required: ["boardId", "name", "brief"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput, context) => {
+          const input = rawInput as {
+            boardId: string;
+            name: string;
+            brief: string;
+            model?: string;
+          };
+          const member = await swarmControl.spawn({
+            parentSessionID: context.sessionID,
+            boardId: input.boardId,
+            name: input.name,
+            brief: input.brief,
+            modelOverride: parseModelRef(input.model) ?? pluginCfg.modelOverride,
+          });
+          return {
+            content: `Spawned @${member.name} (session=${member.sessionID}) on board ${member.boardId}.`,
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_status",
+        description:
+          "Inspect the dynamic Swarm roster and board head for a given boardId.",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "The Swarm board identifier.",
+            },
+          },
+          required: ["boardId"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as { boardId: string };
+          const st = await swarmControl.status(input.boardId);
+          const rosterLines =
+            st.members.length === 0
+              ? "(no active roster members)"
+              : st.members
+                  .map(
+                    (m) =>
+                      `- @${m.name} [${m.status}] session=${m.sessionID}`,
+                  )
+                  .join("\n");
+          return {
+            content: `boardId="${st.boardId}" latestSeq=${st.latestSeq} totalPosts=${st.totalPosts}\n${rosterLines}`,
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_kill",
+        description:
+          "Stop and remove a worker from a dynamic Swarm board.",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "The Swarm board identifier.",
+            },
+            name: {
+              type: "string",
+              description: "Roster name of the worker to stop.",
+            },
+          },
+          required: ["boardId", "name"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as { boardId: string; name: string };
+          const killed = await swarmControl.kill(input.boardId, input.name);
+          return {
+            content: killed
+              ? `Stopped @${input.name} on board ${input.boardId}.`
+              : `Worker @${input.name} not active on board ${input.boardId}.`,
+          };
+        },
+      });
+
+      editor.add({
         name: "orchestra_status",
         description:
           "Inspect active and recent opencode-orchestra background runs (status and latest progress).",
@@ -1043,6 +1156,7 @@ export default Plugin.define({
 
     return async () => {
       runRegistry.cancelAll();
+      await swarmControl.killAll().catch(() => {});
       for (const registration of registrations) {
         await registration.dispose().catch(() => {});
       }
