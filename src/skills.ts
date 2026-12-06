@@ -54,4 +54,22 @@ Choose the right orchestration primitive for the task:
 - When a completion is \`blocked\`, state only the specific blocker and what is needed to unblock.
 - When a completion is \`inconclusive\`, confirm only the material claims against primary workspace evidence (files, diffs, tests) before answering.`,
   },
+  {
+    id: "opencode.orchestra/swarm-monitor",
+    name: "orchestra-swarm-monitor",
+    description:
+      "Stall-detection monitor protocol for active Swarm boards: detects unanswered @mentions, idle coordinators, and wait chains with bounded alert cooldown.",
+    autoinvoke: false,
+    path: "opencode-orchestra://skills/orchestra-swarm-monitor.md",
+    content: `# Orchestra Swarm Stall Monitor
+
+When acting as a Swarm monitor on a shared board:
+1. Call \`swarm_board_status({ boardId })\` and \`swarm_board_read({ boardId })\` to inspect member states (\`working\` / \`waiting\` / \`failed\`) and latest posts.
+2. Detect stalls:
+   - Unanswered \`@mention\` where the mentioned worker is \`waiting\` or \`failed\`.
+   - Worker posted a completion/result that the coordinator has not acknowledged.
+   - Failed worker (\`status=failed\`) needing model switch (\`swarm_model\`) or replacement.
+3. Alert ONLY the single member who can unstick the swarm, rate-limited to at most 3 alerts.
+4. Go dormant once the coordinator posts \`[done]\` or after 5 consecutive idle checks.`,
+  },
 ];

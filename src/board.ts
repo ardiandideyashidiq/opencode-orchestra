@@ -111,6 +111,17 @@ export interface BoardHead {
   lastUpdatedAt?: number;
 }
 
+export async function readBoardBySeqs(
+  storage: PluginStorage,
+  boardId: string,
+  seqs: readonly number[],
+): Promise<BoardPost[]> {
+  if (seqs.length === 0) return [];
+  const wanted = new Set(seqs);
+  const all = await readBoard(storage, boardId, 0);
+  return all.filter((p) => wanted.has(p.seq));
+}
+
 export async function getBoardHead(
   storage: PluginStorage,
   boardId: string,

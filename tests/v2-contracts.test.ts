@@ -454,6 +454,7 @@ describe("V2 Contracts", () => {
         "orchestra-dispatch",
         "orchestra-swarm-protocol",
         "orchestra-verification-discipline",
+        "orchestra-swarm-monitor",
       ]);
       expect(hooks.has("compaction")).toBe(true);
       expect(hooks.has("retry")).toBe(true);

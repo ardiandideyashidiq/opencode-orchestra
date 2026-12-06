@@ -9,6 +9,7 @@ import {
   getBoardHead,
   postToBoard,
   readBoard,
+  readBoardBySeqs,
 } from "./board.js";
 import {
   parseBoostArgs,
@@ -869,6 +870,11 @@ export default Plugin.define({
               minimum: 0,
               description: "Optional sequence cursor; only return posts with seq > afterSeq.",
             },
+            seqs: {
+              type: "array",
+              items: { type: "integer", minimum: 1 },
+              description: "Optional specific post sequence numbers to fetch directly.",
+            },
           },
           required: ["boardId"],
           additionalProperties: false,
@@ -879,13 +885,17 @@ export default Plugin.define({
             workerId?: string;
             channel?: string;
             afterSeq?: number;
+            seqs?: number[];
           };
-          const posts = await readBoard(
-            ctx.storage,
-            input.boardId,
-            input.afterSeq ?? 0,
-            input.channel,
-          );
+          const posts =
+            Array.isArray(input.seqs) && input.seqs.length > 0
+              ? await readBoardBySeqs(ctx.storage, input.boardId, input.seqs)
+              : await readBoard(
+                  ctx.storage,
+                  input.boardId,
+                  input.afterSeq ?? 0,
+                  input.channel,
+                );
           if (input.workerId && posts.length > 0) {
             const latestSeq = Math.max(...posts.map((p) => p.seq));
             markSwarmWorkerRead(input.boardId, input.workerId, latestSeq);
@@ -1086,6 +1096,101 @@ export default Plugin.define({
             content: killed
               ? `Stopped @${input.name} on board ${input.boardId}.`
               : `Worker @${input.name} not active on board ${input.boardId}.`,
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_board_status",
+        description:
+          "Return a live status table for a Swarm board (member states, read cursors, latest post seq, channels).",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "The Swarm board identifier.",
+            },
+          },
+          required: ["boardId"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as { boardId: string };
+          const [st, head] = await Promise.all([
+            swarmControl.status(input.boardId),
+            getBoardHead(ctx.storage, input.boardId),
+          ]);
+          const rows =
+            st.members.length === 0
+              ? "(no dynamic roster members)"
+              : st.members
+                  .map((m) => {
+                    const meta = getSwarmWorkerMeta(m.sessionID);
+                    const modelStr = m.model ? `${m.model.providerID}/${m.model.id}` : "inherited";
+                    return `| @${m.name} | ${m.status} | ${modelStr} | #${meta?.lastSeenSeq ?? 0} | ${m.lastError ?? "-"} |`;
+                  })
+                  .join("\n");
+          return {
+            content: [
+              `boardId="${input.boardId}" latestSeq=${head.latestSeq} totalPosts=${head.totalPosts} channels=${head.channels.join(", ") || "general"}`,
+              "",
+              "| Member | State | Model | Read | Error |",
+              "| :--- | :--- | :--- | :--- | :--- |",
+              rows,
+            ].join("\n"),
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_model",
+        description:
+          "Switch a waiting or failed Swarm worker to another provider/model without killing its conversation history.",
+        input: {
+          type: "object",
+          properties: {
+            boardId: {
+              type: "string",
+              description: "The Swarm board identifier.",
+            },
+            name: {
+              type: "string",
+              description: "Roster name of the worker to switch.",
+            },
+            model: {
+              type: "string",
+              description: "Target model in provider/model format.",
+            },
+            reason: {
+              type: "string",
+              description: "Optional reason for the model switch (e.g. quota exhaustion).",
+            },
+          },
+          required: ["boardId", "name", "model"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as {
+            boardId: string;
+            name: string;
+            model: string;
+            reason?: string;
+          };
+          const parsedModel = parseModelRef(input.model);
+          if (!parsedModel) {
+            return { content: `Invalid model spec "${input.model}". Expected "provider/model".` };
+          }
+          const ok = await swarmControl.switchModel(
+            input.boardId,
+            input.name,
+            parsedModel,
+            input.reason,
+          );
+          return {
+            content: ok
+              ? `Switched @${input.name} to ${parsedModel.providerID}/${parsedModel.id}.`
+              : `Worker @${input.name} not found on board ${input.boardId}.`,
           };
         },
       });

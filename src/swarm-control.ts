@@ -13,7 +13,7 @@ export interface SwarmRosterMember {
   readonly name: string;
   readonly sessionID: string;
   readonly brief: string;
-  readonly model?: ModelRef;
+  model?: ModelRef;
   readonly worktreeDirectory?: string;
   status: RosterMemberStatus;
   lastError?: string;
@@ -25,6 +25,10 @@ export interface SwarmControlSessionClient extends BoostSessionClient {
     sessionID: string;
     text: string;
     resume?: boolean;
+  }): Promise<unknown>;
+  switchModel?(input: {
+    sessionID: string;
+    model: ModelRef;
   }): Promise<unknown>;
 }
 
@@ -45,6 +49,7 @@ export interface SwarmControlPlane {
     totalPosts: number;
   }>;
   kill(boardId: string, name: string): Promise<boolean>;
+  switchModel(boardId: string, name: string, model: ModelRef, reason?: string): Promise<boolean>;
   notifyMentions(boardId: string, post: BoardPost): Promise<string[]>;
   killAll(): Promise<void>;
 }
@@ -166,6 +171,45 @@ export function createSwarmControlPlane(
         author: "coordinator",
         message: `Worker @${normalized} was stopped.`,
       }).catch(() => {});
+      return true;
+    },
+
+    async switchModel(boardId, name, model, reason) {
+      const normalized = normalizeName(name);
+      const roster = boards.get(boardId);
+      const member = roster?.get(normalized);
+      if (!member || member.status === "killed") return false;
+      if (member.status === "working") {
+        throw new Error(`Worker "@${normalized}" is currently working; wait until it is waiting or failed before switching models.`);
+      }
+      if (typeof sessionClient.switchModel === "function") {
+        await sessionClient.switchModel({ sessionID: member.sessionID, model });
+      }
+      member.model = model;
+      member.status = "working";
+      member.lastError = undefined;
+      await postToBoard(storage, boardId, {
+        author: "coordinator",
+        to: normalized,
+        message: `Switched @${normalized} to model ${model.providerID}/${model.id}${reason ? ` (${reason})` : ""}.`,
+      }).catch(() => {});
+      void Promise.resolve()
+        .then(async () => {
+          await sessionClient.synthetic({
+            sessionID: member.sessionID,
+            resume: true,
+            text: `[Swarm Model Switch] Your model was switched to ${model.providerID}/${model.id}${reason ? ` (${reason})` : ""}. Continue any unfinished work on board "${boardId}".`,
+          });
+          await sessionClient.wait({ sessionID: member.sessionID });
+        })
+        .then(() => {
+          if (member.status === "working") member.status = "waiting";
+        })
+        .catch(async (err) => {
+          if (member.status === "killed") return;
+          member.status = "failed";
+          member.lastError = err instanceof Error ? err.message : String(err);
+        });
       return true;
     },
 
