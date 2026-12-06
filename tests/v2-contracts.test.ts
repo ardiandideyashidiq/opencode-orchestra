@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  archiveChannel,
   checkPeerWait,
+  createChannel,
   parseMentions,
   postToBoard,
   readBoardBySeqs,
@@ -18,7 +20,10 @@ import {
   applyContextHook,
   applyIdleParkGuardHook,
   isReadOnlyBlockedTool,
+  recordExplorationCall,
   recordWorkerTurn,
+  registerExplorationBudget,
+  registerMaxGeneratorInvocations,
   registerSwarmWorkerSession,
   registerWorkerTurnLimit,
   resetSessionRegistry,
@@ -467,6 +472,7 @@ describe("V2 Contracts", () => {
         "orchestra-swarm-protocol",
         "orchestra-verification-discipline",
         "orchestra-swarm-monitor",
+        "orchestra-swarm-narrator",
       ]);
       expect(hooks.has("compaction")).toBe(true);
       expect(hooks.has("retry")).toBe(true);
@@ -541,5 +547,28 @@ describe("V2 Contracts", () => {
     expect(createdLocations).toEqual(["/tmp/wt/b-wt-auth"]);
     expect((await control.status("b-wt")).title).toBe("Auth Refactor Swarm");
     await control.killAll();
+  });
+
+  test("2.4.0: channel lifecycle, archived rejection, exploration budget & max generator invocations", async () => {
+    const storage = createMemoryStorage();
+    await createChannel(storage, "b-ch", "blockers", "coordinator", "Blocking issues");
+    await archiveChannel(storage, "b-ch", "blockers");
+    await expect(
+      postToBoard(storage, "b-ch", { author: "worker-1", channel: "blockers", message: "late post" }),
+    ).rejects.toThrow(/archived/i);
+
+    registerExplorationBudget("exp-1", 2);
+    expect(recordExplorationCall("exp-1")?.exceeded).toBe(false);
+    expect(recordExplorationCall("exp-1")?.exceeded).toBe(false);
+    expect(recordExplorationCall("exp-1")?.exceeded).toBe(true);
+
+    registerMaxGeneratorInvocations("gen-1", 2);
+    const evt1 = { sessionID: "gen-1", system: [] as Array<{ type: string; text?: string }>, tools: { read_file: {} } };
+    await applyContextHook(evt1);
+    expect(Object.keys(evt1.tools)).toEqual(["read_file"]);
+    const evt2 = { sessionID: "gen-1", system: [] as Array<{ type: string; text?: string }>, tools: { read_file: {} } };
+    await applyContextHook(evt2);
+    expect(Object.keys(evt2.tools)).toEqual([]);
+    expect(evt2.system[0]?.text).toContain("Max-Turns Guard");
   });
 });

@@ -112,7 +112,11 @@ For every problem you find, record: **input -> expected -> actual -> root cause*
 Fix everything you found. Prefer a correct, clean, minimal diff; rewrite the prior approach if it is fundamentally flawed.
 
 ### Step 4 — Re-verify & Report
-Re-run every failing scenario you found plus the full test suite, and report using the same structured format (What I changed, Why, Verification Record, Known Issues, Untested Edge Cases & Next Step) plus a **Flaws Found & Fixed** section.`;
+Re-run every failing scenario you found plus the full test suite. Start your report with:
+## 1. What the prior attempt got wrong
+(List each issue: input -> expected -> actual -> root cause. If genuinely nothing was wrong, present the concrete test commands you ran and their observed output proving it.)
+
+Then include the structured sections (What I changed, Why, Verification Record, Known Issues, Untested Edge Cases & Next Step) plus a **Flaws Found & Fixed** section.`;
 }
 
 export function buildInvestigatorWorkerL0Prompt(

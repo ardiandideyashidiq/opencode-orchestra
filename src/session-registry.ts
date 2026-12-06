@@ -71,6 +71,53 @@ const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
 const coordinatorSessions = new Map<string, CoordinatorSessionMeta>();
 const idleInFlight = new Set<string>();
 const workerTurnLimits = new Map<string, { count: number; maxTurns: number }>();
+const explorationBudgets = new Map<string, { count: number; maxCalls: number }>();
+const generatorInvocations = new Map<string, { count: number; maxInvocations: number }>();
+
+const EXPLORATION_TOOL_PATTERN =
+  /^(?:read|read_file|grep|grep_search|glob|find|find_by_name|list|list_dir|search|view_file)/i;
+
+export function isExplorationTool(toolName: string): boolean {
+  return EXPLORATION_TOOL_PATTERN.test(toolName.trim());
+}
+
+export function registerExplorationBudget(sessionID: string, maxCalls: number): void {
+  if (maxCalls > 0) {
+    explorationBudgets.set(sessionID, { count: 0, maxCalls });
+  }
+}
+
+export function unregisterExplorationBudget(sessionID: string): void {
+  explorationBudgets.delete(sessionID);
+}
+
+export function recordExplorationCall(sessionID: string): {
+  count: number;
+  maxCalls: number;
+  exceeded: boolean;
+} | undefined {
+  const entry = explorationBudgets.get(sessionID);
+  if (!entry) return undefined;
+  entry.count += 1;
+  return {
+    count: entry.count,
+    maxCalls: entry.maxCalls,
+    exceeded: entry.count > entry.maxCalls,
+  };
+}
+
+export function registerMaxGeneratorInvocations(
+  sessionID: string,
+  maxInvocations: number,
+): void {
+  if (maxInvocations > 0) {
+    generatorInvocations.set(sessionID, { count: 0, maxInvocations });
+  }
+}
+
+export function unregisterMaxGeneratorInvocations(sessionID: string): void {
+  generatorInvocations.delete(sessionID);
+}
 
 export function registerWorkerTurnLimit(sessionID: string, maxTurns: number): void {
   if (maxTurns > 0) {
@@ -185,6 +232,8 @@ export function resetSessionRegistry(): void {
   coordinatorSessions.clear();
   idleInFlight.clear();
   workerTurnLimits.clear();
+  explorationBudgets.clear();
+  generatorInvocations.clear();
 }
 
 export function registerSwarmWorkerSession(
@@ -270,6 +319,28 @@ export async function applyContextHook(
     }
   }
 
+  const genEntry = generatorInvocations.get(event.sessionID);
+  if (genEntry) {
+    genEntry.count += 1;
+    if (genEntry.count >= genEntry.maxInvocations) {
+      for (const toolName of Object.keys(event.tools)) {
+        delete event.tools[toolName];
+      }
+      event.system.push({
+        type: "text",
+        text: `[Orchestra Max-Turns Guard] You have reached the maximum generator invocations (${genEntry.maxInvocations}). Emit your final report now without calling more tools.`,
+      });
+    }
+  }
+
+  const expEntry = explorationBudgets.get(event.sessionID);
+  if (expEntry && expEntry.count >= Math.floor(expEntry.maxCalls * 0.8)) {
+    event.system.push({
+      type: "text",
+      text: `[Orchestra Exploration Budget] You have used ${expEntry.count}/${expEntry.maxCalls} exploration calls. Synthesize your findings and proceed to implementation or final handoff.`,
+    });
+  }
+
   const coordinatorMeta = coordinatorSessions.get(event.sessionID);
   if (coordinatorMeta) {
     if (isCoordinatorExpired(coordinatorMeta, now)) {
@@ -278,7 +349,7 @@ export async function applyContextHook(
       coordinatorMeta.injections += 1;
       event.system.push({
         type: "text",
-         text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] Delegate to the \`${coordinatorMeta.role}\` tool. Once dispatched, tell the user what is running and end this turn without waiting. When a completion arrives, distrust its claims and verify against primary evidence before reporting.`,
+        text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] You are a pipeline coordinator. Your ONLY job is to delegate to the \`${coordinatorMeta.role}\` tool. NEVER perform pre-work or edit files yourself. Once dispatched, tell the user what is running and end this turn. When a completion arrives, verify material claims before reporting.`,
       });
       if (coordinatorMeta.injections >= coordinatorMeta.maxInjections) {
         coordinatorSessions.delete(event.sessionID);

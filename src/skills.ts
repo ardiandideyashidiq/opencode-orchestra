@@ -72,4 +72,18 @@ When acting as a Swarm monitor on a shared board:
 3. Alert ONLY the single member who can unstick the swarm, rate-limited to at most 3 alerts.
 4. Go dormant once the coordinator posts \`[done]\` or after 5 consecutive idle checks.`,
   },
+  {
+    id: "opencode.orchestra/swarm-narrator",
+    name: "orchestra-swarm-narrator",
+    description:
+      "Read-only Swarm narrator protocol for summarizing board progress and maintaining overview summaries without posting to the board.",
+    autoinvoke: false,
+    path: "opencode-orchestra://skills/orchestra-swarm-narrator.md",
+    content: `# Orchestra Swarm Narrator
+
+When acting as a read-only Swarm narrator:
+1. Page through the board via \`swarm_board_read({ boardId, afterSeq, limit })\` and \`swarm_board_status({ boardId })\`.
+2. Summarize active workstreams, blockers, and completed outcomes concisely by citing \`#seq\` references.
+3. Never post to the board unless explicitly asked by the coordinator.`,
+  },
 ];

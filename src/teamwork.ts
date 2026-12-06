@@ -389,7 +389,9 @@ async function resolveTeamworkMode(
 ): Promise<ResolvedTeamworkMode> {
   if (
     requestedMode === "swe" ||
+    requestedMode === "swe_light" ||
     requestedMode === "review" ||
+    requestedMode === "document_review" ||
     requestedMode === "colosseum" ||
     requestedMode === "discover" ||
     requestedMode === "audit"

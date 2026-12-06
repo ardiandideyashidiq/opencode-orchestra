@@ -22,10 +22,14 @@ import {
   buildOrchestratorVerifyPrompt,
 } from "./prompts.js";
 import {
+  registerExplorationBudget,
   registerReadOnlySession,
   registerSwarmWorkerSession,
+  registerWorkerTurnLimit,
+  unregisterExplorationBudget,
   unregisterReadOnlySession,
   unregisterSwarmWorkerSession,
+  unregisterWorkerTurnLimit,
 } from "./session-registry.js";
 
 export interface WorkerRuntimeMeta {
@@ -134,6 +138,8 @@ export async function runIsolatedWorker(
   if (runtimeMeta?.readOnly) {
     registerReadOnlySession(targetSessionID);
   }
+  registerWorkerTurnLimit(targetSessionID, 40);
+  registerExplorationBudget(targetSessionID, 25);
   if (runtimeMeta?.swarmWorker) {
     registerSwarmWorkerSession(
       targetSessionID,
@@ -194,6 +200,8 @@ export async function runIsolatedWorker(
     if (runtimeMeta?.readOnly) {
       unregisterReadOnlySession(targetSessionID);
     }
+    unregisterWorkerTurnLimit(targetSessionID);
+    unregisterExplorationBudget(targetSessionID);
     if (runtimeMeta?.swarmWorker) {
       unregisterSwarmWorkerSession(targetSessionID);
     }
@@ -344,7 +352,7 @@ export async function runBoostPipeline(
       signal,
       undefined,
       undefined,
-      { readOnly: true },
+      { readOnly: mode !== "coder" },
     );
     childSessionIDs.push(verifyResult.sessionID);
 

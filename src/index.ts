@@ -5,11 +5,15 @@ import {
   type VerificationOutcome,
 } from "./dispatch.js";
 import {
+  archiveChannel,
   checkPeerWait,
+  createChannel,
   getBoardHead,
+  listChannels,
   postToBoard,
   readBoard,
   readBoardBySeqs,
+  updateChannelSubscription,
 } from "./board.js";
 import {
   parseBoostArgs,
@@ -36,9 +40,11 @@ import {
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
   getSwarmWorkerMeta,
+  isExplorationTool,
   isReadOnlyBlockedTool,
   isReadOnlySession,
   markSwarmWorkerRead,
+  recordExplorationCall,
   recordWorkerTurn,
   registerCoordinatorSession,
   resetSessionRegistry,
@@ -89,7 +95,9 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
       : "auto";
   const teamworkDefaultMode: TeamworkMode =
     cfg.teamworkDefaultMode === "swe" ||
+    cfg.teamworkDefaultMode === "swe_light" ||
     cfg.teamworkDefaultMode === "review" ||
+    cfg.teamworkDefaultMode === "document_review" ||
     cfg.teamworkDefaultMode === "colosseum" ||
     cfg.teamworkDefaultMode === "discover" ||
     cfg.teamworkDefaultMode === "audit"
@@ -137,14 +145,18 @@ function formatBoostOutput(result: BoostPipelineResult): string {
 function formatTeamworkOutput(result: TeamworkPipelineResult): string {
   const trackLabel =
     result.mode === "swe"
-      ? "SWE Light"
-      : result.mode === "review"
-        ? "Review Track"
-        : result.mode === "discover"
-          ? "Duo Discovery"
-          : result.mode === "audit"
-            ? "Forensic & Victory Audit"
-            : "Colosseum";
+      ? "SWE Team"
+      : result.mode === "swe_light"
+        ? "SWE Light"
+        : result.mode === "review"
+          ? "Review Track"
+          : result.mode === "document_review"
+            ? "Document Review"
+            : result.mode === "discover"
+              ? "Duo Discovery"
+              : result.mode === "audit"
+                ? "Forensic & Victory Audit"
+                : "Colosseum";
   return [
     `# Teamwork (${trackLabel}) — ${result.gateVerdict}`,
     "",
@@ -1036,6 +1048,15 @@ export default Plugin.define({
               type: "string",
               description: "Optional short title/goal for the Swarm board.",
             },
+            channels: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional board channels to subscribe this worker to (default: ['main']).",
+            },
+            forkFrom: {
+              type: "string",
+              description: "Optional member name (or 'coordinator') whose conversation context to fork.",
+            },
             model: {
               type: "string",
               description: "Optional provider/model override.",
@@ -1053,6 +1074,8 @@ export default Plugin.define({
             n?: number;
             useWorktree?: boolean;
             title?: string;
+            channels?: string[];
+            forkFrom?: string;
             model?: string;
           };
           if (input.title) {
@@ -1080,6 +1103,8 @@ export default Plugin.define({
                 name: s.name,
                 brief: s.brief,
                 useWorktree: input.useWorktree,
+                channels: input.channels,
+                forkFrom: input.forkFrom,
                 modelOverride,
               }),
             ),
@@ -1254,6 +1279,95 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "swarm_channel",
+        description:
+          "Manage topic channels on a Swarm board (create, list, subscribe, unsubscribe, archive).",
+        input: {
+          type: "object",
+          properties: {
+            boardId: { type: "string", description: "The Swarm board identifier." },
+            op: {
+              type: "string",
+              enum: ["create", "list", "subscribe", "unsubscribe", "archive"],
+              description: "Channel operation to perform.",
+            },
+            name: { type: "string", description: "Channel name (required for create/subscribe/unsubscribe/archive)." },
+            member: { type: "string", description: "Member name (for create creator or subscribe/unsubscribe)." },
+            topic: { type: "string", description: "Optional channel topic description (for create)." },
+          },
+          required: ["boardId", "op"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as {
+            boardId: string;
+            op: "create" | "list" | "subscribe" | "unsubscribe" | "archive";
+            name?: string;
+            member?: string;
+            topic?: string;
+          };
+          if (input.op === "list") {
+            const channels = await listChannels(ctx.storage, input.boardId);
+            if (channels.length === 0) return { content: "(no topic channels; only #main exists)" };
+            return {
+              content: channels
+                .map(
+                  (c) =>
+                    `- #${c.name}${c.archived ? " [archived]" : ""} subscribers=[${c.subscribers.join(", ")}]${c.topic ? ` — ${c.topic}` : ""}`,
+                )
+                .join("\n"),
+            };
+          }
+          if (!input.name) return { content: `Channel name is required for op="${input.op}".` };
+          if (input.op === "create") {
+            const ch = await createChannel(
+              ctx.storage,
+              input.boardId,
+              input.name,
+              input.member ?? "coordinator",
+              input.topic,
+            );
+            return { content: `Created channel #${ch.name} on board ${input.boardId}.` };
+          }
+          if (input.op === "archive") {
+            const ok = await archiveChannel(ctx.storage, input.boardId, input.name);
+            return { content: ok ? `Archived channel #${input.name}.` : `Channel #${input.name} not found.` };
+          }
+          const updated = await updateChannelSubscription(
+            ctx.storage,
+            input.boardId,
+            input.name,
+            input.member ?? "coordinator",
+            input.op === "subscribe",
+          );
+          return {
+            content: updated
+              ? `Updated #${updated.name} subscribers: [${updated.subscribers.join(", ")}].`
+              : `Channel #${input.name} not found.`,
+          };
+        },
+      });
+
+      editor.add({
+        name: "swarm_title",
+        description: "Set or update the title/goal of an active Swarm board.",
+        input: {
+          type: "object",
+          properties: {
+            boardId: { type: "string", description: "The Swarm board identifier." },
+            title: { type: "string", description: "Short title/goal for the Swarm." },
+          },
+          required: ["boardId", "title"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as { boardId: string; title: string };
+          swarmControl.setTitle(input.boardId, input.title);
+          return { content: `Set title for board ${input.boardId}: "${input.title}".` };
+        },
+      });
+
+      editor.add({
         name: "orchestra_status",
         description:
           "Inspect active and recent opencode-orchestra background runs (status and latest progress).",
@@ -1334,6 +1448,14 @@ export default Plugin.define({
             throw new Error(
               `[Orchestra Turn-Limit Guard] Session ${event.sessionID} exceeded maxTurns (${turnState.maxTurns}). Finalize and report now.`,
             );
+          }
+          if (isExplorationTool(event.tool)) {
+            const expState = recordExplorationCall(event.sessionID);
+            if (expState?.exceeded) {
+              throw new Error(
+                `[Orchestra Exploration Budget] Session ${event.sessionID} exceeded exploration cap (${expState.maxCalls}). Synthesize and finalize now.`,
+              );
+            }
           }
         },
       );

@@ -1,4 +1,12 @@
-import { getBoardHead, postToBoard, type BoardPost, type PluginStorage } from "./board.js";
+import {
+  getBoardHead,
+  listChannels,
+  parseChannelMentions,
+  postToBoard,
+  type BoardPost,
+  type PluginStorage,
+} from "./board.js";
+import { extractConversationContext } from "./context.js";
 import type { ModelRef } from "./parser.js";
 import type { BoostSessionClient } from "./pipeline.js";
 import {
@@ -15,6 +23,8 @@ export interface SwarmRosterMember {
   readonly brief: string;
   model?: ModelRef;
   readonly worktreeDirectory?: string;
+  readonly projectID?: string;
+  readonly channels: string[];
   status: RosterMemberStatus;
   lastError?: string;
   readonly createdAt: number;
@@ -40,6 +50,8 @@ export interface SwarmSpawnInput {
   modelOverride?: ModelRef;
   useWorktree?: boolean;
   projectID?: string;
+  channels?: string[];
+  forkFrom?: string;
 }
 
 export interface SwarmControlWorktreeClient {
@@ -68,6 +80,31 @@ function normalizeName(name: string): string {
   return name.trim().replace(/^@+/, "").toLowerCase();
 }
 
+const VALID_WORKER_NAME = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+
+function validateWorkerName(normalized: string): void {
+  if (!VALID_WORKER_NAME.test(normalized)) {
+    throw new Error(
+      `Invalid worker name "${normalized}". Must match ^[a-z0-9][a-z0-9_-]{0,23}$.`,
+    );
+  }
+  if (
+    normalized === "all" ||
+    normalized === "coordinator" ||
+    normalized.startsWith("coordinator-")
+  ) {
+    throw new Error(`Worker name "${normalized}" is reserved.`);
+  }
+}
+
+function matchesPrefixOrExact(mention: string, memberName: string): boolean {
+  if (mention === "all" || mention === memberName) return true;
+  return (
+    memberName.startsWith(`${mention}-`) &&
+    /^\d+$/.test(memberName.slice(mention.length + 1))
+  );
+}
+
 export function createSwarmControlPlane(
   sessionClient: SwarmControlSessionClient,
   storage: PluginStorage,
@@ -88,9 +125,15 @@ export function createSwarmControlPlane(
   return {
     async spawn(input) {
       const normalized = normalizeName(input.name);
+      validateWorkerName(normalized);
       const roster = getBoardMap(input.boardId);
       const existing = roster.get(normalized);
-      if (existing && existing.status !== "killed") {
+      if (existing) {
+        if (existing.status === "killed") {
+          throw new Error(
+            `Worker name "${normalized}" was previously killed on board "${input.boardId}" and cannot be reused.`,
+          );
+        }
         throw new Error(
           `Worker "${normalized}" already exists on board "${input.boardId}" (status=${existing.status}).`,
         );
@@ -123,9 +166,26 @@ export function createSwarmControlPlane(
         ...(effectiveModel ? { model: effectiveModel } : {}),
       });
 
+      const channels = Array.isArray(input.channels) && input.channels.length > 0
+        ? Array.from(new Set(input.channels.map((c) => c.trim().replace(/^#+/, "").toLowerCase()).filter(Boolean)))
+        : ["main"];
+
+      let forkedContext: string | undefined;
+      if (input.forkFrom) {
+        const forkTarget = normalizeName(input.forkFrom);
+        const sourceSessionID =
+          forkTarget === "coordinator"
+            ? input.parentSessionID
+            : roster.get(forkTarget)?.sessionID;
+        if (sourceSessionID) {
+          forkedContext = await extractConversationContext(sessionClient, sourceSessionID);
+        }
+      }
+
       const post = await postToBoard(storage, input.boardId, {
         author: "coordinator",
         to: normalized,
+        ...(channels[0] && channels[0] !== "main" ? { channel: channels[0] } : {}),
         message: `Assigned @${normalized}: ${input.brief}`,
       });
 
@@ -136,6 +196,8 @@ export function createSwarmControlPlane(
         brief: input.brief,
         model: effectiveModel,
         ...(worktreeDirectory ? { worktreeDirectory } : {}),
+        ...(effectiveProjectID ? { projectID: effectiveProjectID } : {}),
+        channels,
         status: "working",
         createdAt: Date.now(),
       };
@@ -143,12 +205,13 @@ export function createSwarmControlPlane(
       registerSwarmWorkerSession(child.id, input.boardId, normalized, post.seq);
 
       const promptText = [
-        `You are Swarm Worker **${normalized}** on shared board \`${input.boardId}\`.`,
+        `You are Swarm Worker **${normalized}** on shared board \`${input.boardId}\` (channels: ${channels.join(", ")}).`,
         `## Assignment\n${input.brief}`,
+        ...(forkedContext ? ["", `## Forked Context (from ${input.forkFrom})\n${forkedContext}`] : []),
         "",
         "## Board Protocol",
         `- Use \`swarm_board_post(boardId="${input.boardId}", author="${normalized}", message="...")\` to report progress, findings, or @mention peers.`,
-        `- Use \`swarm_board_read(boardId="${input.boardId}", workerId="${normalized}")\` to read peer updates.`,
+        `- Use \`swarm_board_read(boardId="${input.boardId}", workerId="${normalized}")\` to read peer updates. Cite prior posts by \`#seq\` rather than copy-pasting.`,
         "- When your current assignment is complete, post a concise summary to the board and stop (you will be woken automatically if @mentioned).",
       ].join("\n");
 
@@ -198,18 +261,42 @@ export function createSwarmControlPlane(
     async kill(boardId, name) {
       const normalized = normalizeName(name);
       const roster = boards.get(boardId);
-      const member = roster?.get(normalized);
-      if (!member || member.status === "killed") return false;
-      member.status = "killed";
-      unregisterSwarmWorkerSession(member.sessionID);
-      await Promise.resolve(
-        sessionClient.interrupt?.({ sessionID: member.sessionID }),
-      ).catch(() => {});
-      await postToBoard(storage, boardId, {
-        author: "coordinator",
-        message: `Worker @${normalized} was stopped.`,
-      }).catch(() => {});
-      return true;
+      if (!roster) return false;
+      const exact = roster.get(normalized);
+      const targets = exact
+        ? [exact]
+        : Array.from(roster.values()).filter(
+            (m) =>
+              m.status !== "killed" &&
+              m.name.startsWith(`${normalized}-`) &&
+              /^\d+$/.test(m.name.slice(normalized.length + 1)),
+          );
+      if (targets.length === 0) return false;
+
+      let killedAny = false;
+      for (const member of targets) {
+        if (member.status === "killed") continue;
+        member.status = "killed";
+        killedAny = true;
+        unregisterSwarmWorkerSession(member.sessionID);
+        await Promise.resolve(
+          sessionClient.interrupt?.({ sessionID: member.sessionID }),
+        ).catch(() => {});
+        if (member.worktreeDirectory && member.projectID && worktreeClient) {
+          await worktreeClient
+            .remove({
+              projectID: member.projectID,
+              directory: member.worktreeDirectory,
+              force: true,
+            })
+            .catch(() => {});
+        }
+        await postToBoard(storage, boardId, {
+          author: "coordinator",
+          message: `Worker @${member.name} was stopped.`,
+        }).catch(() => {});
+      }
+      return killedAny;
     },
 
     async switchModel(boardId, name, model, reason) {
@@ -260,13 +347,26 @@ export function createSwarmControlPlane(
       if (Array.isArray(post.mentions)) {
         for (const m of post.mentions) targets.add(normalizeName(m));
       }
+      const channelMentions = parseChannelMentions(post.message);
+      if (channelMentions.length > 0) {
+        const channels = await listChannels(storage, boardId);
+        for (const chName of channelMentions) {
+          const ch = channels.find((c) => c.name === chName && !c.archived);
+          if (ch) {
+            for (const sub of ch.subscribers) targets.add(normalizeName(sub));
+          }
+        }
+      }
       if (targets.size === 0) return [];
 
       const woken: string[] = [];
       for (const member of roster.values()) {
         if (member.status !== "waiting") continue;
         if (member.name === authorNorm) continue;
-        if (!targets.has("all") && !targets.has(member.name)) continue;
+        const matched = Array.from(targets).some((t) =>
+          matchesPrefixOrExact(t, member.name),
+        );
+        if (!matched) continue;
 
         member.status = "working";
         woken.push(member.name);
@@ -306,6 +406,15 @@ export function createSwarmControlPlane(
             await Promise.resolve(
               sessionClient.interrupt?.({ sessionID: member.sessionID }),
             ).catch(() => {});
+            if (member.worktreeDirectory && member.projectID && worktreeClient) {
+              await worktreeClient
+                .remove({
+                  projectID: member.projectID,
+                  directory: member.worktreeDirectory,
+                  force: true,
+                })
+                .catch(() => {});
+            }
           }
         }
         boards.delete(boardId);
