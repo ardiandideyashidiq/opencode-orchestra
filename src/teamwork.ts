@@ -439,9 +439,10 @@ export async function runTeamworkPipeline(
     signal,
   } = options;
 
-  const parentContext = additionalContext?.trim()
-    ? undefined
-    : await extractConversationContext(sessionClient, sessionID);
+  const parentContext = await extractConversationContext(
+    sessionClient,
+    sessionID,
+  );
   const effectiveContext = mergeAdditionalContext(
     additionalContext,
     parentContext,

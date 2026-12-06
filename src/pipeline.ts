@@ -242,9 +242,10 @@ export async function runBoostPipeline(
   const childSessionIDs: string[] = [];
 
   throwIfAborted(signal, "Boost pipeline");
-  const parentContext = additionalContext?.trim()
-    ? undefined
-    : await extractConversationContext(sessionClient, sessionID);
+  const parentContext = await extractConversationContext(
+    sessionClient,
+    sessionID,
+  );
   const effectiveContext = mergeAdditionalContext(
     additionalContext,
     parentContext,

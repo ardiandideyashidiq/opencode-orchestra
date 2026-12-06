@@ -318,9 +318,10 @@ export async function runSwarmPipeline(
   const boardId = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   throwIfAborted(signal, "Swarm pipeline");
-  const parentContext = additionalContext?.trim()
-    ? undefined
-    : await extractConversationContext(sessionClient, sessionID);
+  const parentContext = await extractConversationContext(
+    sessionClient,
+    sessionID,
+  );
   const effectiveContext = mergeAdditionalContext(
     additionalContext,
     parentContext,

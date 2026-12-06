@@ -421,7 +421,7 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
     });
 
     expect(prompts[0]).toContain("<original_task>\nReview auth middleware\n</original_task>");
-    expect(prompts[0]).toContain("<additional_context>\nEarlier turn discussed JWT rotation\n</additional_context>");
+    expect(prompts[0]).toContain("<additional_context>\nEarlier turn discussed JWT rotation");
     expect(prompts[0]).toContain("<scoping_context>\nFocus on token expiry only\n</scoping_context>");
   });
 

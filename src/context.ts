@@ -1,8 +1,8 @@
 import type { SessionMessageLike } from "./parser.js";
 import type { BoostSessionClient } from "./pipeline.js";
 
-const DEFAULT_MAX_TURNS = 6;
-const DEFAULT_MAX_CHARS = 4000;
+const DEFAULT_MAX_TURNS = 8;
+const DEFAULT_MAX_CHARS = 8000;
 
 function extractMessageText(msg: SessionMessageLike): string {
   return (msg.content ?? [])
@@ -50,7 +50,7 @@ export async function extractConversationContext(
   }
 
   const turns: string[] = [];
-  for (let i = Math.max(0, endIndex - maxTurns * 2); i < endIndex; i++) {
+  for (let i = endIndex - 1; i >= 0 && turns.length < maxTurns; i--) {
     const msg = messages[i];
     if (msg.type !== "user" && msg.type !== "assistant") continue;
     const text = extractMessageText(msg);
@@ -58,15 +58,18 @@ export async function extractConversationContext(
     const role = msg.type === "user" ? "User" : "Assistant";
     turns.push(`[${role}]: ${text}`);
   }
+  turns.reverse();
 
   if (turns.length === 0) {
     return undefined;
   }
 
-  const recent = turns.slice(-maxTurns);
-  let combined = recent.join("\n\n");
+  let combined = turns.join("\n\n");
   if (combined.length > maxChars) {
-    combined = `...(truncated)\n${combined.slice(combined.length - maxChars)}`;
+    const slice = combined.slice(combined.length - maxChars);
+    const firstNewline = slice.indexOf("\n");
+    const cleanSlice = firstNewline > 0 && firstNewline < 120 ? slice.slice(firstNewline + 1) : slice;
+    combined = `...(truncated)\n${cleanSlice}`;
   }
 
   return combined;
