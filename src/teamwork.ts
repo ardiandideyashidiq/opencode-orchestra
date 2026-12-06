@@ -105,7 +105,7 @@ ${implementerReport}
 ## Rules
 1. Do NOT modify source files.
 2. Independently verify the workspace (inspect modified files, diffs, and test results).
-3. Check every requirement in <original_task>. Do NOT approve work that cheats, skips tests, or leaves fatal defects.
+3. Check every requirement in <original_task> verbatim — fail if any requirement was silently narrowed, stubbed, dropped, or if unrequested breaking public API changes were introduced. Do NOT approve work that cheats, skips tests, or leaves fatal defects.
 4. Start your response with:
    - \`VERDICT: PASS\` if all requirements are met and verified, OR
    - \`VERDICT: FAIL\` if defects or unverified critical gaps remain.

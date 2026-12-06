@@ -207,7 +207,11 @@ export default Plugin.define({
     );
     const registrations: Array<{ readonly dispose: () => Promise<void> }> = [];
     const runRegistry = createRunRegistry();
-    const swarmControl = createSwarmControlPlane(ctx.session as any, ctx.storage);
+    const swarmControl = createSwarmControlPlane(
+      ctx.session as any,
+      ctx.storage,
+      ctx.worktree as any,
+    );
 
     const formatModelSpec = (ref: ModelRef | undefined): string | undefined =>
       ref ? `${ref.providerID}/${ref.id}` : undefined;
@@ -997,7 +1001,7 @@ export default Plugin.define({
       editor.add({
         name: "swarm_spawn",
         description:
-          "Spawn a persistent Swarm worker onto a shared board. The worker runs its brief, parks in waiting state, and wakes automatically when @mentioned on the board.",
+          "Spawn one or more persistent Swarm workers onto a shared board (supports sharding via tasks[] or n, optional worktree isolation, and board title). Workers park in waiting state and wake automatically when @mentioned.",
         input: {
           type: "object",
           properties: {
@@ -1007,11 +1011,30 @@ export default Plugin.define({
             },
             name: {
               type: "string",
-              description: "Unique worker roster name (e.g. backend, verifier, ui).",
+              description: "Unique worker roster name (or base name when n > 1 or tasks is set).",
             },
             brief: {
               type: "string",
               description: "Clear assignment and definition of done for this worker.",
+            },
+            tasks: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional per-worker slice targets; spawns <name>-1..<name>-k.",
+            },
+            n: {
+              type: "integer",
+              minimum: 1,
+              maximum: 6,
+              description: "Optional number of homogeneous copies to spawn (<name>-1..<name>-n).",
+            },
+            useWorktree: {
+              type: "boolean",
+              description: "If true, give each spawned worker its own isolated git worktree.",
+            },
+            title: {
+              type: "string",
+              description: "Optional short title/goal for the Swarm board.",
             },
             model: {
               type: "string",
@@ -1026,17 +1049,48 @@ export default Plugin.define({
             boardId: string;
             name: string;
             brief: string;
+            tasks?: string[];
+            n?: number;
+            useWorktree?: boolean;
+            title?: string;
             model?: string;
           };
-          const member = await swarmControl.spawn({
-            parentSessionID: context.sessionID,
-            boardId: input.boardId,
-            name: input.name,
-            brief: input.brief,
-            modelOverride: parseModelRef(input.model) ?? pluginCfg.modelOverride,
-          });
+          if (input.title) {
+            swarmControl.setTitle(input.boardId, input.title);
+          }
+          const modelOverride = parseModelRef(input.model) ?? pluginCfg.modelOverride;
+          const slices: Array<{ name: string; brief: string }> =
+            Array.isArray(input.tasks) && input.tasks.length > 0
+              ? input.tasks.map((t, idx) => ({
+                  name: `${input.name}-${idx + 1}`,
+                  brief: `${input.brief}\n\nAssigned slice: ${t}`,
+                }))
+              : input.n && input.n > 1
+                ? Array.from({ length: Math.min(6, input.n) }, (_, idx) => ({
+                    name: `${input.name}-${idx + 1}`,
+                    brief: input.brief,
+                  }))
+                : [{ name: input.name, brief: input.brief }];
+
+          const spawned = await Promise.all(
+            slices.map((s) =>
+              swarmControl.spawn({
+                parentSessionID: context.sessionID,
+                boardId: input.boardId,
+                name: s.name,
+                brief: s.brief,
+                useWorktree: input.useWorktree,
+                modelOverride,
+              }),
+            ),
+          );
           return {
-            content: `Spawned @${member.name} (session=${member.sessionID}) on board ${member.boardId}.`,
+            content: spawned
+              .map(
+                (m) =>
+                  `Spawned @${m.name} (session=${m.sessionID}${m.worktreeDirectory ? `, worktree=${m.worktreeDirectory}` : ""}) on board ${m.boardId}.`,
+              )
+              .join("\n"),
           };
         },
       });
@@ -1137,7 +1191,7 @@ export default Plugin.define({
                   .join("\n");
           return {
             content: [
-              `boardId="${input.boardId}" latestSeq=${head.latestSeq} totalPosts=${head.totalPosts} channels=${head.channels.join(", ") || "general"}`,
+              `boardId="${input.boardId}"${st.title ? ` title="${st.title}"` : ""} latestSeq=${head.latestSeq} totalPosts=${head.totalPosts} channels=${head.channels.join(", ") || "general"}`,
               "",
               "| Member | State | Model | Read | Error |",
               "| :--- | :--- | :--- | :--- | :--- |",

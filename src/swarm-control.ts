@@ -38,12 +38,22 @@ export interface SwarmSpawnInput {
   name: string;
   brief: string;
   modelOverride?: ModelRef;
+  useWorktree?: boolean;
+  projectID?: string;
+}
+
+export interface SwarmControlWorktreeClient {
+  create(input: { projectID: string; name?: string }): Promise<{ directory: string }>;
+  remove(input: { projectID: string; directory: string; force: boolean }): Promise<void>;
 }
 
 export interface SwarmControlPlane {
   spawn(input: SwarmSpawnInput): Promise<SwarmRosterMember>;
+  setTitle(boardId: string, title: string): void;
+  getTitle(boardId: string): string | undefined;
   status(boardId: string): Promise<{
     boardId: string;
+    title?: string;
     members: SwarmRosterMember[];
     latestSeq: number;
     totalPosts: number;
@@ -61,8 +71,10 @@ function normalizeName(name: string): string {
 export function createSwarmControlPlane(
   sessionClient: SwarmControlSessionClient,
   storage: PluginStorage,
+  worktreeClient?: SwarmControlWorktreeClient,
 ): SwarmControlPlane {
   const boards = new Map<string, Map<string, SwarmRosterMember>>();
+  const titles = new Map<string, string>();
 
   const getBoardMap = (boardId: string): Map<string, SwarmRosterMember> => {
     let map = boards.get(boardId);
@@ -88,9 +100,25 @@ export function createSwarmControlPlane(
         ? await sessionClient.get({ sessionID: input.parentSessionID }).catch(() => undefined)
         : undefined;
       const effectiveModel = input.modelOverride ?? parent?.model;
+      const effectiveProjectID = input.projectID ?? parent?.projectID;
+
+      let worktreeDirectory: string | undefined;
+      if (input.useWorktree && worktreeClient && effectiveProjectID) {
+        try {
+          const wt = await worktreeClient.create({
+            projectID: effectiveProjectID,
+            name: `${input.boardId}-${normalized}`,
+          });
+          worktreeDirectory = wt.directory;
+        } catch {
+          worktreeDirectory = undefined;
+        }
+      }
 
       const child = await sessionClient.create({
-        parentID: input.parentSessionID,
+        ...(worktreeDirectory
+          ? { location: { directory: worktreeDirectory } }
+          : { parentID: input.parentSessionID }),
         title: `Swarm Worker (${normalized})`,
         ...(effectiveModel ? { model: effectiveModel } : {}),
       });
@@ -107,6 +135,7 @@ export function createSwarmControlPlane(
         sessionID: child.id,
         brief: input.brief,
         model: effectiveModel,
+        ...(worktreeDirectory ? { worktreeDirectory } : {}),
         status: "working",
         createdAt: Date.now(),
       };
@@ -146,11 +175,20 @@ export function createSwarmControlPlane(
       return member;
     },
 
+    setTitle(boardId, title) {
+      titles.set(boardId, title.trim());
+    },
+
+    getTitle(boardId) {
+      return titles.get(boardId);
+    },
+
     async status(boardId) {
       const roster = boards.get(boardId);
       const head = await getBoardHead(storage, boardId);
       return {
         boardId,
+        ...(titles.get(boardId) ? { title: titles.get(boardId) } : {}),
         members: roster ? Array.from(roster.values()) : [],
         latestSeq: head.latestSeq,
         totalPosts: head.totalPosts,

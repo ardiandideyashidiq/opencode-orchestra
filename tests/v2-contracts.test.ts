@@ -497,4 +497,49 @@ describe("V2 Contracts", () => {
     expect(parseTeamworkArgs("--swe-light Fix typo").mode).toBe("swe_light");
     expect(parseTeamworkArgs("--doc-review Audit RFC").mode).toBe("document_review");
   });
+
+  test("2.3.0: SwarmControlPlane supports board title and per-worker worktree isolation", async () => {
+    const storage = createMemoryStorage();
+    const createdLocations: Array<string | undefined> = [];
+    const control = createSwarmControlPlane(
+      {
+        async get() {
+          return { projectID: "proj-1", model: { providerID: "p", id: "m" } };
+        },
+        async create(input) {
+          createdLocations.push(input.location?.directory);
+          return { id: "wt-child-1" };
+        },
+        async prompt() {},
+        async wait() {},
+        async context() {
+          return [];
+        },
+        async generate() {
+          return { text: "" };
+        },
+        async synthetic() {},
+      },
+      storage,
+      {
+        async create({ name }) {
+          return { directory: `/tmp/wt/${name}` };
+        },
+        async remove() {},
+      },
+    );
+
+    control.setTitle("b-wt", "Auth Refactor Swarm");
+    const member = await control.spawn({
+      parentSessionID: "p1",
+      boardId: "b-wt",
+      name: "auth",
+      brief: "Refactor JWT",
+      useWorktree: true,
+    });
+    expect(member.worktreeDirectory).toBe("/tmp/wt/b-wt-auth");
+    expect(createdLocations).toEqual(["/tmp/wt/b-wt-auth"]);
+    expect((await control.status("b-wt")).title).toBe("Auth Refactor Swarm");
+    await control.killAll();
+  });
 });
