@@ -70,6 +70,32 @@ const readOnlySessions = new Set<string>();
 const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
 const coordinatorSessions = new Map<string, CoordinatorSessionMeta>();
 const idleInFlight = new Set<string>();
+const workerTurnLimits = new Map<string, { count: number; maxTurns: number }>();
+
+export function registerWorkerTurnLimit(sessionID: string, maxTurns: number): void {
+  if (maxTurns > 0) {
+    workerTurnLimits.set(sessionID, { count: 0, maxTurns });
+  }
+}
+
+export function unregisterWorkerTurnLimit(sessionID: string): void {
+  workerTurnLimits.delete(sessionID);
+}
+
+export function recordWorkerTurn(sessionID: string): {
+  count: number;
+  maxTurns: number;
+  exceeded: boolean;
+} | undefined {
+  const entry = workerTurnLimits.get(sessionID);
+  if (!entry) return undefined;
+  entry.count += 1;
+  return {
+    count: entry.count,
+    maxTurns: entry.maxTurns,
+    exceeded: entry.count > entry.maxTurns,
+  };
+}
 
 function isCoordinatorExpired(
   meta: CoordinatorSessionMeta,
@@ -157,6 +183,8 @@ export function resetSessionRegistry(): void {
   readOnlySessions.clear();
   swarmWorkerSessions.clear();
   coordinatorSessions.clear();
+  idleInFlight.clear();
+  workerTurnLimits.clear();
 }
 
 export function registerSwarmWorkerSession(

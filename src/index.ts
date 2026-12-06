@@ -36,7 +36,10 @@ import {
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
   getSwarmWorkerMeta,
+  isReadOnlyBlockedTool,
+  isReadOnlySession,
   markSwarmWorkerRead,
+  recordWorkerTurn,
   registerCoordinatorSession,
   resetSessionRegistry,
   unregisterCoordinatorSession,
@@ -1260,6 +1263,27 @@ export default Plugin.define({
       });
     });
     if (toolReg) registrations.push(toolReg);
+
+    if (typeof (ctx as any).tool?.hook === "function") {
+      const toolBeforeReg = await (ctx as any).tool.hook(
+        "execute.before",
+        async (event: { sessionID?: string; tool?: string }) => {
+          if (!event?.sessionID || !event?.tool) return;
+          if (isReadOnlySession(event.sessionID) && isReadOnlyBlockedTool(event.tool)) {
+            throw new Error(
+              `[Orchestra Read-Only Guard] Tool "${event.tool}" is blocked in read-only session ${event.sessionID}.`,
+            );
+          }
+          const turnState = recordWorkerTurn(event.sessionID);
+          if (turnState?.exceeded) {
+            throw new Error(
+              `[Orchestra Turn-Limit Guard] Session ${event.sessionID} exceeded maxTurns (${turnState.maxTurns}). Finalize and report now.`,
+            );
+          }
+        },
+      );
+      if (toolBeforeReg) registrations.push(toolBeforeReg);
+    }
 
     if (typeof (ctx as any).skill?.transform === "function") {
       const skillReg = await (ctx as any).skill.transform((editor: any) => {
