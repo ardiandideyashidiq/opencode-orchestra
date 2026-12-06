@@ -1,109 +1,104 @@
-# Konfigurasi & Penggunaan
+# Konfigurasi & Penggunaan (`opencode-orchestra`)
 
-## 1. Instalasi di `opencode.jsonc`
+Panduan instalasi, konfigurasi `opencode.jsonc`, flag slash command, dan skema tool aktual sesuai implementasi `src/index.ts` — disusun dengan kerangka **5W+1H**.
 
-Pasang rilis terbaru `opencode-orchestra@latest` dari npm tanpa clone manual:
+---
 
-```sh
-opencode plugin add opencode-orchestra@latest
-```
+## 1. What — Apa yang Bisa Dikonfigurasi?
 
-Atau tambahkan langsung ke `opencode.jsonc` proyek atau global (`~/.config/opencode/opencode.jsonc`):
+Plugin menerima opsi konfigurasi melalui `options` pada entri `plugins` di `opencode.jsonc`:
+
+| Opsi | Tipe | Default | Fungsi |
+| :--- | :--- | :--- | :--- |
+| `defaultMode` | `"auto" \| "coder" \| "investigate"` | `"auto"` | Mode default untuk `/boost`. |
+| `defaultRounds` | `number` | `1` | Jumlah ronde `ImprovementWorker` untuk `/boost`. |
+| `teamworkDefaultMode` | `"auto" \| "swe" \| "review" \| "audit" \| "discover" \| "colosseum"` | `"auto"` | Track default untuk `/teamwork`. |
+| `teamworkMaxQaRounds` | `number` | `2` | Batas maksimal ronde QA fix loop pada track `swe`. |
+| `swarmDefaultMode` | `"auto" \| "fanout" \| "pipeline"` | `"auto"` | Mode default untuk `/swarm`. |
+| `swarmDefaultWorkers` | `number` (`2..6`) | `3` | Jumlah worker paralel default untuk `/swarm`. |
+| `model` | `string` (`"provider/model"`) | *(warisi parent)* | Override model default untuk semua worker jika diinginkan. |
+
+---
+
+## 2. Why — Mengapa Config Tidak Disimpan di Repo Ini?
+
+Repo `opencode-orchestra` sengaja tidak meng-commit `opencode.jsonc` agar tidak menimpa konfigurasi global/proyek milik pengguna. Pengguna menambahkan entri plugin sendiri di file konfigurasi OpenCode masing-masing.
+
+---
+
+## 3. Who — Siapa yang Menggunakan Mode Instalasi Mana?
+
+- **Pengguna umum:** Instal dari npm registry menggunakan `"package": "opencode-orchestra@latest"`.
+- **Kontributor / pengembang lokal:** Clone repo, jalankan `bun install && bun run build`, lalu arahkan ke `"package": "./"` (gunakan `"./"`, **bukan** `"."`, karena OpenCode membaca `"."` sebagai spesifikasi paket npm).
+
+---
+
+## 4. Where — Di Mana Konfigurasi Diletakkan?
+
+Tambahkan ke `opencode.jsonc` di root proyek atau konfigurasi global OpenCode:
 
 ```jsonc
 {
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-orchestra@latest"]
-}
-```
-
-Dengan opsi konfigurasi lengkap:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
       "package": "opencode-orchestra@latest",
       "options": {
         "defaultMode": "auto",
-        "improvementRounds": 1,
-        "maxExtraVerificationRounds": 1,
+        "defaultRounds": 1,
         "teamworkDefaultMode": "auto",
-        "teamworkQaRounds": 1,
-        "teamworkWorkers": 2,
+        "teamworkMaxQaRounds": 2,
         "swarmDefaultMode": "auto",
-        "swarmWorkers": 3,
-        "model": "anthropic/claude-sonnet-4"
+        "swarmDefaultWorkers": 3
+        // "model": "anthropic/claude-sonnet-4-5"
       }
     }
   ]
 }
 ```
 
-Gunakan `opencode plugin update` untuk memperbarui `opencode-orchestra@latest` ke rilis terbaru (atau pin ke versi spesifik seperti `opencode-orchestra@1.1.0` bila perlu). Catatan pengembangan (bukan instalasi pengguna): clone repo, jalankan `bun install && bun run build`, lalu tambahkan `"package": "./"` ke `plugins` di config proyek/global kamu sendiri (pakai `"./"`, bukan `"."`—OpenCode membaca `"."` sebagai spec paket npm). Cek status dengan `opencode plugin list` / `opencode plugin check`.
-
-### Tabel Opsi Plugin
-
-| Opsi | Tipe / Rentang | Default | Keterangan |
-| --- | --- | --- | --- |
-| `defaultMode` | `"auto" \| "coder" \| "investigate"` | `"auto"` | Mode default `/boost`. |
-| `improvementRounds` | `number` (`0..5`) | `1` | Jumlah ronde *Improvement Worker* setelah `Worker L0` pada `/boost`. |
-| `maxExtraVerificationRounds` | `number` (`0..3`) | `1` | Maksimum ronde perbaikan tambahan jika *spot-check* `/boost` gagal. |
-| `teamworkDefaultMode` | `"auto" \| "swe" \| "review" \| "colosseum" \| "audit" \| "discover"` | `"auto"` | Mode default `/teamwork`. |
-| `teamworkQaRounds` | `number` (`0..3`) | `1` | Jumlah ronde QA/audit pada `/teamwork`. |
-| `teamworkWorkers` | `number` (`2..5`) | `2` | Jumlah *worker* paralel untuk `/teamwork`. |
-| `swarmDefaultMode` | `"auto" \| "fanout" \| "pipeline"` | `"auto"` | Mode default `/swarm`. |
-| `swarmWorkers` | `number` (`2..6`) | `3` | Jumlah *worker* / *slice* untuk `/swarm`. |
-| `model` | `string` (`provider/model`) | *(inherit)* | Override model untuk semua *worker*; kosongkan agar mewarisi model aktif sesi. |
-
 ---
 
-## 2. Penggunaan Slash Commands
+## 5. When — Kapan Memakai Flag Slash Command?
 
 ### `/boost`
 ```text
-/boost Perbaiki race condition di session cache dan tambahkan test
-/boost --investigate Telusuri penyebab timeout saat payload > 2MB
-/boost --coder --rounds=2 --model=openai/gpt-5 Refactor middleware auth ke async
+/boost [--coder | --investigate | --auto] [--rounds N] [--model provider/model] [--] <task>
 ```
+- Gunakan `--coder` untuk perubahan kode & pengujian; `--investigate` untuk analisis/riset read-only.
+- Gunakan `--rounds N` untuk menambah jumlah putaran perbaikan (default `1`).
 
 ### `/teamwork`
 ```text
-/teamwork Bangun modul rate-limiter lengkap dengan test dan benchmark
-/teamwork --swe --qa-rounds=2 --workers=3 --no-interview Migrasi layer database ke connection pool baru
-/teamwork [skip-interview] --review Audit keamanan seluruh endpoint autentikasi
-/teamwork --audit Audit keamanan, error handling, dan edge case di payment service
-/teamwork --discover Telusuri akar masalah memory leak pada background worker
-/teamwork --colosseum --workers=3 Bandingkan 3 desain algoritma caching terbaik
+/teamwork [--swe | --review | --audit | --discover | --colosseum] [--qa-rounds N] [--workers N] [--no-interview] [--model provider/model] [--] <task>
 ```
+- Gunakan `--no-interview` (atau `[skip-interview]`) untuk langsung mengeksekusi tanpa fase scoping interview.
+- `--workers N` saat ini hanya dipakai oleh track `colosseum` (track lain mengabaikannya).
 
 ### `/swarm`
 ```text
-/swarm Tambahkan unit test untuk semua modul di src/
-/swarm --fanout --workers=4 --worktree Audit performa, keamanan, error handling, dan typing
-/swarm --pipeline --workers=3 Rancang skema, implementasi API, lalu tulis test integrasi
+/swarm [--fanout | --pipeline] [--workers N] [--worktree] [--model provider/model] [--] <task>
 ```
+- `--workers N`: dibatasi antara `2` sampai `6`.
+- `--worktree`: membuat git worktree per worker.
+  > **Peringatan V1:** Di implementasi V1 saat ini, blok `finally` di `src/swarm.ts` menghapus worktree dengan `force: true` sebelum return sehingga editan kode di `--worktree` ikut terhapus. Jangan gunakan `--worktree` untuk tugas penulisan kode sebelum perbaikan P0 di [Blueprint Redesign V2](v2-redesign.md) selesai.
 
 ---
 
-## 3. Penggunaan sebagai Tools
+## 6. How — Bagaimana Skema Tool Aktual Bekerja?
 
-Agen OpenCode juga dapat memanggil langsung tool berikut:
-- `boost({ task, mode?, rounds?, model? })`
-- `teamwork({ task, mode?, qaRounds?, workers?, scopingContext?, model? })`
-- `swarm({ task, mode?, workers?, useWorktree?, model? })`
-- `swarm_board_post({ boardId, author, to?, channel?, message })`
-- `swarm_board_read({ boardId, afterSeq?, channel?, workerId? })`
-- `swarm_board_head({ boardId })`
-- `swarm_wait_check({ boardId, workerId, afterSeq? })`
+Semua tool berikut terdaftar di `src/index.ts` (dengan `additionalProperties: false`):
 
----
+### Tool Orkestrasi Utama
+- **`boost`**: `{ task, mode?, rounds?, model?, additionalContext?, continueSessionID? }`
+- **`teamwork`**: `{ task, mode?, maxQaRounds?, workers?, scopingContext?, model?, additionalContext? }`
+- **`swarm`**: `{ task, mode?, workers?, worktree?, model?, additionalContext? }`
 
-## 4. Alur Dispatch dan Verifikasi
+> **Catatan `additionalContext` (V1):** Jika diisi, pipeline V1 saat ini melewati `extractConversationContext()` dari parent session. Gunakan hanya jika kamu menyertakan konteks yang sudah lengkap, atau tunggu perbaikan penggabungan konteks di V2.
 
-1. Slash command menampilkan pesan pengguna apa adanya. Direktif orchestrator masuk ke context model, bukan ke percakapan.
-2. Tool mengembalikan konfirmasi dispatch segera. Satu head orchestrator mengendalikan seluruh worker dan verifier.
-3. Setelah pipeline selesai, verifier subagent independen memeriksa klaim terhadap workspace. Untuk kerja coding ia menjalankan build atau test yang relevan.
-4. Hanya jawaban `STATUS: PASS` yang dinggap verified. Jika verifier terblokir atau tidak konklusif setelah percobaan terbatas, completion menyebut blocker konkret, bukan melaporkan laporan worker sebagai hasil.
-5. Sesi utama memeriksa klaim yang material dan menjawab hanya pertanyaan pengguna, tanpa narasi proses atau siapa yang benar.
+### Tool Shared Board (Swarm)
+- **`swarm_board_post`**: `{ boardId, author, message, to?, tags? }`
+- **`swarm_board_read`**: `{ boardId, sinceSeq?, limit? }`
+- **`swarm_board_head`**: `{ boardId }`
+- **`swarm_wait_check`**: `{ boardId, workerId, lastSeenSeq? }`
+
+> **Catatan Transparansi V1:** Meskipun `src/board.ts` sudah mendukung `channel`, skema tool `swarm_board_post` dan `swarm_board_read` di `src/index.ts` saat ini **belum** menyertakan `channel` maupun `workerId` (dengan `additionalProperties: false`). Sinkronisasi skema ini masuk prioritas P0 di [Blueprint Redesign V2](v2-redesign.md).

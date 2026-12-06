@@ -1,54 +1,94 @@
-# Arsitektur & Cara Kerja
+# Arsitektur & Cara Kerja (`opencode-orchestra` V1)
 
-`opencode-orchestra` mengadaptasi tiga pola orkestrasi multi-agen (`owl` / `/boost`, `/teamwork`, dan `/swarm`) ke dalam API OpenCode V2 (`@opencode/plugin`).
+Dokumen ini menjelaskan arsitektur aktual `opencode-orchestra` saat ini (V1) menggunakan kerangka **5W+1H**, termasuk batasan yang sudah teridentifikasi untuk perbaikan di [Blueprint Redesign V2](v2-redesign.md).
 
-## 1. `/boost` (`src/pipeline.ts`)
+---
 
-Cocok untuk masalah **sulit/rumit** (bug konkurensi, optimasi algoritma, investigasi *root cause*, *refactoring* ketat):
+## 1. What — Apa Arsitektur `opencode-orchestra` V1?
 
-1. **Phase 1 — Strategy & Routing**: Mengklasifikasikan tugas ke `coder` (`DeepCoder`) atau `investigate` (`DeepInvestigator`), dengan *fallback* heuristik.
-2. **Phase 2 — Isolated Execution & Challenge**:
-   - **Layer 0 Worker** mengerjakan implementasi/investigasi awal di *child session* terisolasi dan menghasilkan laporan jujur (*Verification Record* / *Remaining Questions & Gaps*).
-   - **Improvement Worker #1..N** memahami `<original_task>` secara independen sebelum membaca `<prior_attempt>`, mencoba mematahkan hasil sebelumnya, memperbaiki celah, dan menguji ulang. Loop mendukung *adaptive early-stop* bila laporan tidak lagi memiliki celah terbuka (`hasReportUnresolvedGaps`).
-3. **Phase 3 — Orchestrator Spot-Check**: Memverifikasi hasil akhir (`VERDICT: PASS` / `FAIL`) dan memicu ronde perbaikan tambahan bila masih ada celah.
+`opencode-orchestra` adalah plugin OpenCode V2 (`Plugin.define({ id: "opencode.orchestra" })`) yang mendaftarkan:
+- **3 Slash Command** (`boost`, `teamwork`, `swarm`) via `ctx.command.transform`.
+- **7 Tool** (`boost`, `teamwork`, `swarm`, `swarm_board_post`, `swarm_board_read`, `swarm_board_head`, `swarm_wait_check`) via `ctx.tool.transform`.
+- **2 Session Hook** (`context`, `experimental.idle`) via `ctx.session.hook`.
 
-## 2. `/teamwork` (`src/teamwork.ts`)
+Secara desain, V1 bekerja sebagai **orkestrator pipeline berbasis TypeScript** yang membuat *child session* terisolasi (`ctx.session.create`), mengirim prompt terstruktur (`ctx.session.prompt`), menunggu selesai (`ctx.session.wait`), lalu mengembalikan hasil ke *parent session* via `ctx.session.synthetic({ resume: true })`.
 
-Cocok untuk tugas **multi-peran** atau proyek dengan beberapa tahap dan gerbang audit:
+```mermaid
+flowchart LR
+    U["User: /boost, /teamwork, /swarm"] --> CMD["command.transform\n(parse flags + simpan directive)"]
+    CMD --> P["ctx.session.prompt\n(kirim teks command)"]
+    P --> HOOK["session.hook('context')\n(injeksi directive tersembunyi)"]
+    HOOK --> LLM["Coordinator LLM\n(memanggil tool)"]
+    LLM --> BG["dispatchBackground()\n(return ack cepat)"]
+    BG --> PIPE["Child Sessions\n(Worker -> Verifier)"]
+    PIPE --> SYN["ctx.session.synthetic\n(resume: true + untrusted report)"]
+    SYN --> LLM
+```
 
-- **Orchestra Verification**: After the head pipeline finishes, `verifyReportAutomatically` runs its own subagent checks. Only a `STATUS: PASS` answer reaches the user. Blocked runs report the blocker.
-- **Milestone Persistence (`ctx.storage`)**: Status milestone dan gate disimpan ke `teamwork:run:<runId>`.
-- **Sibling Lifecycle**: Semua track paralel menggunakan `Promise.allSettled` agar tidak ada *worker* saudara yang *orphaned* saat salah satu gagal.
-- **`swe`**: Implementer → parallel Gate Reviewer + Critic → ronde QA/perbaikan dengan *cumulative open-issues ledger*.
-- **`review`**: Tinjauan paralel (Reviewer + Critic, read-only) → Track Synthesizer.
-- **`colosseum`**: Beberapa *contender* menghasilkan solusi kandidat secara independen → independent `Verifier` (*empirical fact-checker*) → *Teamwork Judge* membandingkan dan memilih/menggabungkan pendekatan terbaik.
-- **`audit`**: Auditor paralel (read-only) untuk keamanan, kebenaran, dan *edge case* → Audit Synthesizer.
-- **`discover`**: Investigator paralel (read-only) untuk eksplorasi dan *root cause* → Discovery Synthesizer.
+---
 
-## 3. `/swarm` (`src/swarm.ts`)
+## 2. Why — Mengapa Desain Ini Dibuat Seperti Ini?
 
-Cocok untuk tugas **luas** yang bisa dipecah ke beberapa *slice* independen:
+- **Model-agnostic:** Semua prompt dan alur orkestrasi tidak mengunci provider/model tertentu; *child session* secara eksplisit mewarisi `parent.model` melalui `sessionClient.get({ sessionID: parentID })` (karena OpenCode V2 jatuh ke global default jika `model` dikosongkan).
+- **Isolasi konteks worker:** Setiap worker berjalan di session terpisah agar *context window* parent tidak penuh oleh proses eksplorasi atau percobaan perbaikan.
+- **Anti-halusinasi:** Laporan worker dibungkus `<untrusted_worker_report>` dan melewati tahap verifikasi sebelum disajikan ke pengguna.
 
-- **Multi-Channel Shared Message Board (`ctx.storage`)**: Setiap run membuat `boardId` (disimpan sebagai `swarm:board:<boardId>`); worker dan Synthesizer dapat saling membaca/mengirim pembaruan antar-channel dengan `@mention` routing lewat `swarm_board_head`, `swarm_board_read`, `swarm_board_post`, dan `swarm_wait_check`.
-- **Idle Park-Guard (`experimental.idle`)**: Hook `experimental.idle` mendeteksi pesan peer yang belum dibaca saat worker hendak berhenti dan membangunkan worker secara reaktif.
-- **Per-Worker Git Worktree (`--worktree`)**: Dengan flag `--worktree` (atau `useWorktree: true`), setiap worker berjalan di *git worktree* terisolasi melalui `ctx.worktree.create` dan otomatis dibersihkan di blok `finally` (dengan catatan fallback di blackboard bila `projectID` tidak tersedia).
-- **`fanout`**: Memecah tugas menjadi `N` *slice* independen, menjalankan `N` *worker* secara paralel (`Promise.allSettled`), lalu mensintesis hasil gabungan.
-- **`pipeline`**: Menjalankan Stage 1 paralel → Stage 2 **Verification & Critique + Sentinel & Gap Audit** secara paralel (read-only) → Stage 3 Synthesizer.
+---
 
-## Desain Model-Agnostic & Runtime Hooks
+## 3. Who — Siapa Komponen & Modul Utama?
 
-- **Pewarisan model eksplisit**: `runIsolatedWorker()` membaca model aktif sesi induk via `ctx.session.get({ sessionID: parentID })` lalu meneruskannya secara eksplisit ke `ctx.session.create({ ..., model })` (kecuali user mengaturnya lewat `--model` atau opsi `model`), karena mengosongkan `model` di OpenCode akan jatuh ke model default global. Saat `--worktree` aktif, `parentID` dikosongkan dan `location: { directory }` diteruskan karena OpenCode mengabaikan `location` jika `parentID` diisi.
-- **Read-Only Enforcement, Coordinator Reminder & Board Head (`session.hook`)**: Hook `context` menghapus tool tulis & eksekusi shell pada sesi read-only, menyuntikkan pengingat peran Orchestrator secara terbatas (TTL + batas injeksi + pembersihan saat idle) agar sesi tidak *drift* atau *leak*, serta menyuntikkan status head board Swarm terbaru ke sesi worker aktif.
-- **Isolasi, abort safety & cleanup**: Setiap *worker* berjalan di *child session* terpisah, meredam *unhandled rejection* saat `AbortSignal` membatalkan `session.wait`, dan `plugin.setup()` mengembalikan fungsi `Cleanup` yang membuang seluruh `Registration` dan mereset `src/session-registry.ts`.
+| Modul | Peran |
+| :--- | :--- |
+| [`src/index.ts`](../src/index.ts) | Entrypoint plugin: registrasi command, tool, hook, dan `Cleanup` handler. |
+| [`src/dispatch.ts`](../src/dispatch.ts) | Eksekusi background non-blocking (`dispatchBackground`) dan pembentukan pesan completion. |
+| [`src/pipeline.ts`](../src/pipeline.ts) | Pipeline `/boost` (3 fase) dan helper bersama `runIsolatedWorker()`. |
+| [`src/teamwork.ts`](../src/teamwork.ts) | Pipeline `/teamwork` untuk 5 track (`swe`, `review`, `audit`, `discover`, `colosseum`) + persistensi milestone. |
+| [`src/swarm.ts`](../src/swarm.ts) | Pipeline `/swarm` (`fanout` / `pipeline`), pembagian slice, dan dukungan `--worktree`. |
+| [`src/board.ts`](../src/board.ts) | Shared message board berbasis `ctx.storage` (`swarm:board:<boardId>`) & state teamwork (`teamwork:run:<runId>`). |
+| [`src/verify.ts`](../src/verify.ts) | Verifier independen (`verifyReportAutomatically`) yang dijalankan sebelum hasil dikirim ke parent. |
+| [`src/context.ts`](../src/context.ts) | Ekstraksi konteks percakapan sebelumnya (`extractConversationContext`) dan deteksi gap (`hasReportUnresolvedGaps`). |
+| [`src/session-registry.ts`](../src/session-registry.ts) | Registry runtime: read-only tool stripping, coordinator directive injection, dan park-guard `experimental.idle`. |
+| [`src/parser.ts`](../src/parser.ts) | Parser flag CLI, `provider/model`, ekstraksi pesan asisten, parser slice/verdict, dan klasifikasi heuristik. |
+| [`src/prompts.ts`](../src/prompts.ts) | Template prompt untuk `/boost` (`DeepCoder`, `DeepInvestigator`, `ImprovementWorker`, `OrchestratorVerify`). |
 
-## Struktur Kode Sumber
+---
 
-- [`src/index.ts`](../src/index.ts): Registrasi plugin (`Plugin.define`), slash command (`/boost`, `/teamwork`, `/swarm`), tool (`boost`, `teamwork`, `swarm`, `swarm_board_head`, `swarm_board_post`, `swarm_board_read`, `swarm_wait_check`), session hooks (`context`, `experimental.idle`), dan `Cleanup` handler.
-- [`src/pipeline.ts`](../src/pipeline.ts): Orkestrator `/boost` dan helper `runIsolatedWorker()`.
-- [`src/teamwork.ts`](../src/teamwork.ts): Orkestrator `/teamwork` (`swe`, `review`, `colosseum`, `audit`, `discover`).
-- [`src/swarm.ts`](../src/swarm.ts): Orkestrator `/swarm` (`fanout`, `pipeline`).
-- [`src/board.ts`](../src/board.ts): Helper `PluginStorage` untuk multi-channel message board (`swarm:board:<boardId>`) dan persistensi milestone (`teamwork:run:<runId>`).
-- [`src/context.ts`](../src/context.ts): Ekstraksi konteks percakapan sebelumnya (tanpa membocorkan prompt Orchestrator aktif) dan `hasReportUnresolvedGaps()`.
-- [`src/session-registry.ts`](../src/session-registry.ts): Registry sesi runtime untuk read-only tool stripping, coordinator role reminder, serta Swarm read-cursor & idle park-guard.
-- [`src/prompts.ts`](../src/prompts.ts): Template prompt untuk seluruh peran *worker* dan *orchestrator*.
-- [`src/parser.ts`](../src/parser.ts): Parser argumen CLI, `provider/model`, ekstraktor teks asisten, parser *slice* swarm, parser verdict, dan `heuristicClassifyTeamwork`.
+## 4. Where — Di Mana State & Isolasi Dijalankan?
+
+- **Session State:** Disimpan in-memory pada module-level `Map`/`Set` di `src/session-registry.ts` (`readOnlySessions`, `swarmWorkerSessions`, `coordinatorSessions`).
+- **Board & Milestone:** Disimpan di `ctx.storage` dengan prefix `swarm:board:<boardId>` dan `teamwork:run:<runId>` (error storage diperlakukan non-fatal).
+- **Worktree Isolation (`--worktree`):** Dibuat lewat `ctx.worktree.create({ projectID })`. Karena OpenCode V2 mengabaikan `location` saat `parentID` diisi, `runIsolatedWorker()` menghilangkan `parentID` dan mengirim `location: { directory }` sambil tetap meneruskan `effectiveModel`.
+
+---
+
+## 5. When — Kapan Setiap Pipeline Dijalankan?
+
+### `/boost`
+1. **Fase 1 (Classify + L0):** Mengklasifikasikan tugas ke `coder` atau `investigate`, lalu menjalankan `DeepCoder` atau `DeepInvestigator`.
+2. **Fase 2 (Improvement Loop):** Menjalankan `ImprovementWorker` (default 1 ronde) untuk mengaudit dan memperbaiki hasil L0.
+3. **Fase 3 (Verification):** Menjalankan `Orchestrator Verify`, diikuti `verifyReportAutomatically` di layer dispatch, lalu mengembalikan laporan ke parent session.
+
+### `/teamwork`
+Memiliki 5 track yang dipilih via flag atau klasifikasi otomatis:
+- **`swe`**: Implementer → Gate (Reviewer + Critic) → QA Fix Loop (hingga `maxQaRounds`) dengan cumulative open-issues ledger.
+- **`review`**: Reviewer + Critic paralel → Synthesizer.
+- **`audit`**: Forensic Auditor + Victory Auditor paralel → Synthesizer.
+- **`discover`**: Dua Researcher paralel dengan sudut pandang berbeda → Curator.
+- **`colosseum`**: N Competitor (default 2) → Judge + Proof Verifier.
+
+### `/swarm`
+Memiliki 2 mode:
+- **`fanout`**: Planner memecah tugas menjadi `2..6` slice → N worker berjalan paralel (`Promise.allSettled`) → Synthesizer.
+- **`pipeline`**: Planner → Stage 1 (N worker paralel) → Stage 2 (Critique + Sentinel) → Synthesizer.
+
+---
+
+## 6. How — Bagaimana Batasan Aktual V1 Bekerja (Transparansi)
+
+Audit arsitektur menemukan beberapa batasan nyata pada V1 yang sedang ditargetkan untuk redesign V2:
+- **Indirection 2-hop** pada slash command membuat model kadang bingung di tengah session.
+- **Triple verification** pada `/boost` menambah latensi & biaya token.
+- **Swarm V1 adalah batch one-shot**, bukan runtime worker persisten/reaktif; `--worktree` saat ini menghapus worktree di `finally` sebelum di-merge, dan schema `swarm_board_post`/`swarm_board_read` belum mengekspos `channel`/`workerId`.
+- **Context extraction** hanya mengambil 6 turn teks terakhir (maks 4000 karakter) tanpa tool output, dan dilewati jika `additionalContext` diisi.
+
+Rincian lengkap setiap temuan ada di [Reverse Engineering & Audit Parity AGY](reverse-engineering.md) dan solusinya di [Blueprint Redesign V2](v2-redesign.md).
