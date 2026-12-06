@@ -7,13 +7,30 @@ export const READ_ONLY_STRIPPED_TOOLS = [
   "multiedit",
   "apply_patch",
   "notebook_edit",
+  "write_file",
+  "edit_file",
+  "delete_file",
+  "create_file",
+  "move_file",
   "bash",
   "shell",
   "sh",
   "exec",
   "terminal",
   "run_command",
+  "boost",
+  "teamwork",
+  "swarm",
 ] as const;
+
+const READ_ONLY_BLOCKED_SET = new Set<string>(READ_ONLY_STRIPPED_TOOLS);
+const READ_ONLY_BLOCKED_PATTERN =
+  /(?:^|_)(?:write|edit|patch|delete|remove|create_file|move_file|bash|shell|exec|terminal|run_command)(?:$|_)/i;
+
+export function isReadOnlyBlockedTool(toolName: string): boolean {
+  const lower = toolName.toLowerCase();
+  return READ_ONLY_BLOCKED_SET.has(lower) || READ_ONLY_BLOCKED_PATTERN.test(lower);
+}
 
 export interface SwarmWorkerMeta {
   boardId: string;
@@ -51,6 +68,7 @@ const DEFAULT_COORDINATOR_MAX_INJECTIONS: Record<CoordinatorRole, number> = {
 const readOnlySessions = new Set<string>();
 const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
 const coordinatorSessions = new Map<string, CoordinatorSessionMeta>();
+const idleInFlight = new Set<string>();
 
 function isCoordinatorExpired(
   meta: CoordinatorSessionMeta,
@@ -212,8 +230,8 @@ export async function applyContextHook(
   now = Date.now(),
 ): Promise<void> {
   if (readOnlySessions.has(event.sessionID)) {
-    for (const toolName of READ_ONLY_STRIPPED_TOOLS) {
-      if (toolName in event.tools) {
+    for (const toolName of Object.keys(event.tools)) {
+      if (isReadOnlyBlockedTool(toolName)) {
         delete event.tools[toolName];
       }
     }
@@ -280,7 +298,11 @@ export async function applyIdleParkGuardHook(
   if (swarmMeta.parkGuardCount >= MAX_PARK_GUARD_WAKES) {
     return false;
   }
+  if (idleInFlight.has(event.sessionID)) {
+    return false;
+  }
 
+  idleInFlight.add(event.sessionID);
   try {
     const status = await checkPeerWait(
       storage,
@@ -291,9 +313,6 @@ export async function applyIdleParkGuardHook(
     if (!status.hasUnreadPeerActivity) {
       return false;
     }
-
-    swarmMeta.lastSeenSeq = status.latestSeq;
-    swarmMeta.parkGuardCount += 1;
 
     const formatted = status.unreadForWorker
       .map(
@@ -307,8 +326,12 @@ export async function applyIdleParkGuardHook(
       text: `[Swarm Park-Guard] Before finalizing, review these unread peer board messages for ${swarmMeta.workerId} (boardId="${swarmMeta.boardId}"):\n${formatted}\n\nIncorporate any relevant findings or handoffs into your final report.`,
       resume: true,
     });
+    swarmMeta.lastSeenSeq = status.latestSeq;
+    swarmMeta.parkGuardCount += 1;
     return true;
   } catch {
     return false;
+  } finally {
+    idleInFlight.delete(event.sessionID);
   }
 }

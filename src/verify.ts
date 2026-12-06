@@ -1,5 +1,9 @@
 import { extractAssistantText, type ModelRef } from "./parser.js";
 import type { BoostSessionClient } from "./pipeline.js";
+import {
+  registerReadOnlySession,
+  unregisterReadOnlySession,
+} from "./session-registry.js";
 
 export interface VerificationOptions {
   sessionID: string;
@@ -106,6 +110,8 @@ async function runVerifier(
     title,
     ...(model ? { model } : {}),
   });
+  const isReadOnly = options.mode !== "coder";
+  if (isReadOnly) registerReadOnlySession(child.id);
   try {
     await sessionClient.prompt({ sessionID: child.id, text: prompt });
     await sessionClient.wait({ sessionID: child.id });
@@ -116,6 +122,7 @@ async function runVerifier(
     if (!text) throw new Error(`${title} returned no verification output`);
     return { sessionID: child.id, text };
   } finally {
+    if (isReadOnly) unregisterReadOnlySession(child.id);
     await Promise.resolve(sessionClient.interrupt?.({ sessionID: child.id })).catch(() => {});
   }
 }
