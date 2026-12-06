@@ -342,6 +342,8 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
     expect([...commands.keys()].sort()).toEqual(["boost", "swarm", "teamwork"]);
     expect([...tools.keys()].sort()).toEqual([
       "boost",
+      "orchestra_cancel",
+      "orchestra_status",
       "swarm",
       "swarm_board_head",
       "swarm_board_post",

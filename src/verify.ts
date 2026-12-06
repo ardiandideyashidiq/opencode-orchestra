@@ -13,6 +13,7 @@ export interface VerificationOptions {
   modelOverride?: ModelRef;
   verifierTitle?: string;
   maxVerificationRounds?: number;
+  signal?: AbortSignal;
 }
 
 export interface VerificationResult {
@@ -138,6 +139,9 @@ export async function verifyReportAutomatically(
   let latestBlockers: string[] = [];
 
   for (let round = 1; round <= rounds; round++) {
+    if (options.signal?.aborted) {
+      throw new Error("Verification aborted.");
+    }
     const result = await runVerifier(
       sessionClient,
       `${options.verifierTitle ?? "Orchestra Verifier"}${round > 1 ? ` Recheck #${round}` : ""}`,

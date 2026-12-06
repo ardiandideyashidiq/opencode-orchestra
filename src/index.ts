@@ -1,5 +1,9 @@
 import { Plugin } from "@opencode/plugin";
-import { dispatchBackground, type VerificationOutcome } from "./dispatch.js";
+import {
+  createRunRegistry,
+  dispatchBackground,
+  type VerificationOutcome,
+} from "./dispatch.js";
 import {
   checkPeerWait,
   getBoardHead,
@@ -194,6 +198,7 @@ export default Plugin.define({
       ctx.options as unknown as Record<string, unknown>,
     );
     const registrations: Array<{ readonly dispose: () => Promise<void> }> = [];
+    const runRegistry = createRunRegistry();
 
     const formatModelSpec = (ref: ModelRef | undefined): string | undefined =>
       ref ? `${ref.providerID}/${ref.id}` : undefined;
@@ -205,6 +210,7 @@ export default Plugin.define({
       mode: VerificationMode,
       modelOverride?: ModelRef,
       verifierTitle?: string,
+      signal?: AbortSignal,
     ): Promise<VerificationOutcome> => {
       const result = await verifyReportAutomatically(ctx.session, {
         sessionID,
@@ -213,6 +219,7 @@ export default Plugin.define({
         mode,
         verifierTitle,
         maxVerificationRounds: pluginCfg.maxExtraVerificationRounds + 1,
+        signal,
         ...(modelOverride ? { modelOverride } : {}),
       });
       if (!result.blocked) {
@@ -244,7 +251,8 @@ export default Plugin.define({
         sessionID: params.sessionID,
         role: "boost",
         task: params.task,
-        run: async () => {
+        registry: runRegistry,
+        run: async ({ signal, onProgress }) => {
           const result = await runBoostPipeline(ctx.session, {
             sessionID: params.sessionID,
             task: params.task,
@@ -254,12 +262,14 @@ export default Plugin.define({
             improvementRounds: params.rounds ?? pluginCfg.improvementRounds,
             maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
             modelOverride: params.modelOverride,
+            onProgress,
+            signal,
           });
           resolvedBoostMode = result.mode;
           report = formatBoostOutput(result);
           return report;
         },
-        verify: () =>
+        verify: (_report, signal) =>
           runVerifier(
             params.sessionID,
             params.task,
@@ -267,6 +277,7 @@ export default Plugin.define({
             verificationMode(resolvedBoostMode),
             params.modelOverride,
             "Boost Final Verifier",
+            signal,
           ),
       });
     };
@@ -288,7 +299,8 @@ export default Plugin.define({
         sessionID: params.sessionID,
         role: "teamwork",
         task: params.task,
-        run: async () => {
+        registry: runRegistry,
+        run: async ({ signal, onProgress }) => {
           const result = await runTeamworkPipeline(ctx.session, {
             sessionID: params.sessionID,
             task: params.task,
@@ -299,18 +311,22 @@ export default Plugin.define({
             scopingContext: params.scopingContext,
             storage: ctx.storage,
             modelOverride: params.modelOverride,
+            onProgress,
+            signal,
           });
           resolvedTeamworkMode = result.mode;
           report = formatTeamworkOutput(result);
           return report;
         },
-        verify: () =>
+        verify: (_report, signal) =>
           runVerifier(
             params.sessionID,
             params.task,
             report,
             verificationMode(resolvedTeamworkMode),
             params.modelOverride,
+            undefined,
+            signal,
           ),
       });
     };
@@ -330,7 +346,8 @@ export default Plugin.define({
         sessionID: params.sessionID,
         role: "swarm",
         task: params.task,
-        run: async () => {
+        registry: runRegistry,
+        run: async ({ signal, onProgress }) => {
           const result = await runSwarmPipeline(ctx.session, {
             sessionID: params.sessionID,
             task: params.task,
@@ -341,17 +358,21 @@ export default Plugin.define({
             storage: ctx.storage,
             worktree: ctx.worktree,
             modelOverride: params.modelOverride,
+            onProgress,
+            signal,
           });
           report = formatSwarmOutput(result);
           return report;
         },
-        verify: () =>
+        verify: (_report, signal) =>
           runVerifier(
             params.sessionID,
             params.task,
             report,
             "generic",
             params.modelOverride,
+            undefined,
+            signal,
           ),
       });
     };
@@ -941,6 +962,69 @@ export default Plugin.define({
           };
         },
       });
+      editor.add({
+        name: "orchestra_status",
+        description:
+          "Inspect active and recent opencode-orchestra background runs (status and latest progress).",
+        input: {
+          type: "object",
+          properties: {
+            runID: {
+              type: "string",
+              description: "Optional specific runID to inspect.",
+            },
+          },
+          additionalProperties: false,
+        },
+        execute: async (rawInput, context) => {
+          const input = (rawInput ?? {}) as { runID?: string };
+          if (input.runID) {
+            const rec = runRegistry.get(input.runID);
+            if (!rec) return { content: `Run not found: ${input.runID}` };
+            return {
+              content: `${rec.runID} [${rec.role}] status=${rec.status} progress="${rec.progress}"`,
+            };
+          }
+          const list = runRegistry.list(context?.sessionID);
+          if (list.length === 0) {
+            return { content: "(no orchestra runs recorded for this session)" };
+          }
+          return {
+            content: list
+              .map(
+                (r) =>
+                  `- ${r.runID} [${r.role}] status=${r.status} progress="${r.progress}"`,
+              )
+              .join("\n"),
+          };
+        },
+      });
+
+      editor.add({
+        name: "orchestra_cancel",
+        description:
+          "Cancel an active opencode-orchestra background run by runID.",
+        input: {
+          type: "object",
+          properties: {
+            runID: {
+              type: "string",
+              description: "The runID returned when the pipeline was dispatched.",
+            },
+          },
+          required: ["runID"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput) => {
+          const input = rawInput as { runID: string };
+          const cancelled = runRegistry.cancel(input.runID);
+          return {
+            content: cancelled
+              ? `Cancelled ${input.runID}.`
+              : `Run ${input.runID} is not active or was not found.`,
+          };
+        },
+      });
     });
     if (toolReg) registrations.push(toolReg);
 
@@ -958,6 +1042,7 @@ export default Plugin.define({
     }
 
     return async () => {
+      runRegistry.cancelAll();
       for (const registration of registrations) {
         await registration.dispose().catch(() => {});
       }
