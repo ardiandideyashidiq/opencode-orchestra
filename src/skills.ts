@@ -1,0 +1,57 @@
+export interface OrchestraSkillDef {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly autoinvoke?: boolean;
+  readonly path: string;
+  readonly content: string;
+}
+
+export const ORCHESTRA_SKILLS: readonly OrchestraSkillDef[] = [
+  {
+    id: "opencode.orchestra/dispatch",
+    name: "orchestra-dispatch",
+    description:
+      "Playbook for choosing between /boost, /teamwork, /swarm, and dynamic swarm_spawn, plus monitoring/cancelling runs with orchestra_status and orchestra_cancel.",
+    autoinvoke: false,
+    path: "opencode-orchestra://skills/orchestra-dispatch.md",
+    content: `# Orchestra Dispatch Playbook
+
+Choose the right orchestration primitive for the task:
+- **\`boost\`**: Deep iterative reasoning or high-risk bugfix/refactoring (L0 -> Improvement -> Independent Verification).
+- **\`teamwork\`**: Role-based multi-agent workflow (\`swe\`, \`review\`, \`audit\`, \`discover\`, \`colosseum\`) with QA/review gates.
+- **\`swarm\`**: One-shot parallel fanout/pipeline across 2-6 slices with a shared board and synthesizer.
+- **\`swarm_spawn\` / \`swarm_status\` / \`swarm_kill\`**: Interactive, persistent Swarm roster where workers park in \`waiting\` state and wake automatically on \`@mention\`.
+
+## Monitoring & Control
+- Call \`orchestra_status()\` to inspect active/recent runs and their latest progress.
+- Call \`orchestra_cancel({ runID })\` to abort a runaway or obsolete background run cleanly.`,
+  },
+  {
+    id: "opencode.orchestra/swarm-protocol",
+    name: "orchestra-swarm-protocol",
+    description:
+      "Shared message board protocol for coordinators and workers using swarm_spawn, swarm_board_post, swarm_board_read, and @mention wakeups.",
+    autoinvoke: false,
+    path: "opencode-orchestra://skills/orchestra-swarm-protocol.md",
+    content: `# Orchestra Swarm Board Protocol
+
+1. **Spawn focused workers**: Give each \`swarm_spawn\` worker a distinct \`name\`, clear ownership, and definition of done.
+2. **Targeted \`@mention\` routing**: Post \`@worker-name\` (or \`to: "worker-name"\`) via \`swarm_board_post\` to wake a \`waiting\` worker automatically. Use \`channel\` (e.g. \`blockers\`, \`handoffs\`) to keep topics organized.
+3. **Park cleanly**: After posting your result to the board, stop your turn — you will be woken if mentioned.
+4. **Land & clean up**: Inspect \`swarm_status({ boardId })\` and call \`swarm_kill({ boardId, name })\` once a worker's job is finished.`,
+  },
+  {
+    id: "opencode.orchestra/verification-discipline",
+    name: "orchestra-verification-discipline",
+    description:
+      "Evidence-first verification checklist when handling <untrusted_worker_report> or blocked/inconclusive verification outcomes.",
+    autoinvoke: false,
+    path: "opencode-orchestra://skills/orchestra-verification-discipline.md",
+    content: `# Orchestra Verification Discipline
+
+- When a completion arrives with \`<verified_answer>\`, present the verified answer plainly in the user's language without process narration.
+- When a completion is \`blocked\`, state only the specific blocker and what is needed to unblock.
+- When a completion is \`inconclusive\`, confirm only the material claims against primary workspace evidence (files, diffs, tests) before answering.`,
+  },
+];

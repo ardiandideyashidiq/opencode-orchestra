@@ -27,12 +27,14 @@ import {
   runTeamworkPipeline,
   type TeamworkPipelineResult,
 } from "./teamwork.js";
+import { ORCHESTRA_SKILLS } from "./skills.js";
 import { verifyReportAutomatically } from "./verify.js";
 import {
   advanceSwarmWorkerOnOwnPost,
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
+  getSwarmWorkerMeta,
   markSwarmWorkerRead,
   registerCoordinatorSession,
   resetSessionRegistry,
@@ -214,6 +216,18 @@ export default Plugin.define({
       verifierTitle?: string,
       signal?: AbortSignal,
     ): Promise<VerificationOutcome> => {
+      let vcsDiff: string | undefined;
+      if (typeof (ctx as any).vcs?.diff === "function") {
+        try {
+          const raw = await (ctx as any).vcs.diff({});
+          const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+          if (text && text.trim()) {
+            vcsDiff = text.length > 6000 ? `${text.slice(0, 6000)}\n...(diff truncated)` : text;
+          }
+        } catch {
+          // Non-fatal VCS diff fetch
+        }
+      }
       const result = await verifyReportAutomatically(ctx.session, {
         sessionID,
         task,
@@ -222,6 +236,7 @@ export default Plugin.define({
         verifierTitle,
         maxVerificationRounds: pluginCfg.maxExtraVerificationRounds + 1,
         signal,
+        ...(vcsDiff ? { vcsDiff } : {}),
         ...(modelOverride ? { modelOverride } : {}),
       });
       if (!result.blocked) {
@@ -1141,6 +1156,15 @@ export default Plugin.define({
     });
     if (toolReg) registrations.push(toolReg);
 
+    if (typeof (ctx as any).skill?.transform === "function") {
+      const skillReg = await (ctx as any).skill.transform((editor: any) => {
+        for (const skill of ORCHESTRA_SKILLS) {
+          editor.add(skill);
+        }
+      });
+      if (skillReg) registrations.push(skillReg);
+    }
+
     if (typeof ctx.session.hook === "function") {
       const ctxHookReg = await ctx.session.hook("context", async (event: any) => {
         await applyContextHook(event, ctx.storage);
@@ -1152,6 +1176,40 @@ export default Plugin.define({
         await applyIdleParkGuardHook(event, ctx.storage, ctx.session as any);
       });
       if (idleHookReg) registrations.push(idleHookReg);
+
+      const compactionHookReg = await ctx.session.hook("compaction", async (event: any) => {
+        const activeRuns = runRegistry
+          .list(event.sessionID)
+          .filter((r) => r.status === "running");
+        const swarmMeta = getSwarmWorkerMeta(event.sessionID);
+        const notes: string[] = [];
+        if (activeRuns.length > 0) {
+          notes.push(
+            `Active Orchestra runs: ${activeRuns.map((r) => `${r.runID} (${r.role}: ${r.progress})`).join("; ")}.`,
+          );
+        }
+        if (swarmMeta) {
+          notes.push(
+            `Active Swarm worker identity: workerId="${swarmMeta.workerId}", boardId="${swarmMeta.boardId}", lastSeenSeq=${swarmMeta.lastSeenSeq}.`,
+          );
+        }
+        if (notes.length > 0 && Array.isArray(event.system)) {
+          event.system.push({
+            type: "text",
+            text: `[Orchestra Compaction Preservation]\n${notes.join("\n")}`,
+          });
+        }
+      });
+      if (compactionHookReg) registrations.push(compactionHookReg);
+
+      const retryHookReg = await ctx.session.hook("retry", async (event: any) => {
+        if (!getSwarmWorkerMeta(event.sessionID)) return;
+        const attempt = typeof event.attempt === "number" ? event.attempt : 1;
+        if (attempt <= 2) {
+          event.decision = { retry: true, delay: attempt * 1000 };
+        }
+      });
+      if (retryHookReg) registrations.push(retryHookReg);
     }
 
     return async () => {

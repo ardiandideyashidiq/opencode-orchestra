@@ -546,8 +546,10 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
 
     expect(disposed.sort()).toEqual([
       "command",
+      "hook:compaction",
       "hook:context",
       "hook:experimental.idle",
+      "hook:retry",
       "tool",
     ]);
     expect(isCoordinatorSession("cleanup-coord")).toBe(false);

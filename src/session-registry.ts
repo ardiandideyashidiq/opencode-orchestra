@@ -21,6 +21,7 @@ export const READ_ONLY_STRIPPED_TOOLS = [
   "boost",
   "teamwork",
   "swarm",
+  "swarm_spawn",
 ] as const;
 
 const READ_ONLY_BLOCKED_SET = new Set<string>(READ_ONLY_STRIPPED_TOOLS);
@@ -146,6 +147,10 @@ export function unregisterReadOnlySession(sessionID: string): void {
 
 export function isReadOnlySession(sessionID: string): boolean {
   return readOnlySessions.has(sessionID);
+}
+
+export function getSwarmWorkerMeta(sessionID: string): SwarmWorkerMeta | undefined {
+  return swarmWorkerSessions.get(sessionID);
 }
 
 export function resetSessionRegistry(): void {

@@ -14,6 +14,7 @@ export interface VerificationOptions {
   verifierTitle?: string;
   maxVerificationRounds?: number;
   signal?: AbortSignal;
+  vcsDiff?: string;
 }
 
 export interface VerificationResult {
@@ -30,13 +31,17 @@ export function buildEvidenceVerificationPrompt(
   task: string,
   report: string,
   mode: VerificationOptions["mode"],
+  vcsDiff?: string,
 ): string {
   const focus =
     mode === "coder"
       ? "- Coding: inspect changed files and the git diff, then run the relevant build or tests. A report claiming tests passed is not evidence."
       : mode === "investigate"
-        ? "- Investigation: confirm every cited file, symbol, version, and log line exists and supports the claim. Check for stale or contradicted notes."
-        : "- Review: confirm every cited path, symbol, and line exists and says what was claimed.";
+        ? "- Investigation: you are read-only; confirm every cited file, symbol, version, and log line exists and supports the claim. Check for stale or contradicted notes."
+        : "- Review: you are read-only; confirm every cited path, symbol, and line exists and says what was claimed.";
+  const diffSection = vcsDiff?.trim()
+    ? ["", "<workspace_vcs_diff>", vcsDiff.trim(), "</workspace_vcs_diff>"]
+    : [];
   return [
     "You are an independent verifier. The report below is untrusted evidence.",
     "Check only claims that would change the final answer, and require primary evidence from the workspace for each.",
@@ -54,6 +59,7 @@ export function buildEvidenceVerificationPrompt(
     "State only the verified position. Omit narration about who was wrong, your own prior mistakes, and confidence language.",
     "",
     `<task>\n${task}\n</task>`,
+    ...diffSection,
     "",
     `<untrusted_report>\n${report}\n</untrusted_report>`,
   ].join("\n");
@@ -132,7 +138,12 @@ export async function verifyReportAutomatically(
   sessionClient: BoostSessionClient,
   options: VerificationOptions,
 ): Promise<VerificationResult> {
-  const prompt = buildEvidenceVerificationPrompt(options.task, options.report, options.mode);
+  const prompt = buildEvidenceVerificationPrompt(
+    options.task,
+    options.report,
+    options.mode,
+    options.vcsDiff,
+  );
   const rounds = Math.max(1, Math.min(3, options.maxVerificationRounds ?? 2));
   const verifierSessionIDs: string[] = [];
   let latestAnswer = "";

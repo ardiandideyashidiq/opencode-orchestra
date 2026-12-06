@@ -6,7 +6,7 @@ import {
   unregisterSwarmWorkerSession,
 } from "./session-registry.js";
 
-export type RosterMemberStatus = "working" | "waiting" | "killed";
+export type RosterMemberStatus = "working" | "waiting" | "failed" | "killed";
 
 export interface SwarmRosterMember {
   readonly boardId: string;
@@ -16,6 +16,7 @@ export interface SwarmRosterMember {
   readonly model?: ModelRef;
   readonly worktreeDirectory?: string;
   status: RosterMemberStatus;
+  lastError?: string;
   readonly createdAt: number;
 }
 
@@ -122,11 +123,19 @@ export function createSwarmControlPlane(
           await sessionClient.prompt({ sessionID: child.id, text: promptText });
           await sessionClient.wait({ sessionID: child.id });
         })
-        .catch(() => {})
-        .finally(() => {
+        .then(() => {
           if (member.status === "working") {
             member.status = "waiting";
           }
+        })
+        .catch(async (err) => {
+          if (member.status === "killed") return;
+          member.status = "failed";
+          member.lastError = err instanceof Error ? err.message : String(err);
+          await postToBoard(storage, input.boardId, {
+            author: normalized,
+            message: `Worker @${normalized} failed: ${member.lastError}`,
+          }).catch(() => {});
         });
 
       return member;
@@ -188,11 +197,19 @@ export function createSwarmControlPlane(
             });
             await sessionClient.wait({ sessionID: member.sessionID });
           })
-          .catch(() => {})
-          .finally(() => {
+          .then(() => {
             if (member.status === "working") {
               member.status = "waiting";
             }
+          })
+          .catch(async (err) => {
+            if (member.status === "killed") return;
+            member.status = "failed";
+            member.lastError = err instanceof Error ? err.message : String(err);
+            await postToBoard(storage, boardId, {
+              author: member.name,
+              message: `Worker @${member.name} failed during @mention wakeup: ${member.lastError}`,
+            }).catch(() => {});
           });
       }
       return woken;

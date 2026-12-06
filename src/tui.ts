@@ -10,7 +10,7 @@ type Session = NonNullable<ReturnType<Sessions["get"]>>;
 type Message = ReturnType<Sessions["message"]["list"]>[number];
 type Part = Extract<Message, { type: "assistant" }>["content"][number];
 
-const BOOST_WORKER = /^Boost (?:Deep(?:Coder|Investigator) (?:L0|(?:Improvement|Fix) #\d+)|Orchestrator Verify #\d+|Final Verifier(?: Recheck #\d+)?)$/;
+const BOOST_WORKER = /^(?:Boost (?:Deep(?:Coder|Investigator) (?:L0|(?:Improvement|Fix) #\d+)|Orchestrator Verify #\d+|Final Verifier(?: Recheck #\d+)?)|Teamwork .+|Swarm .+|Orchestra Verifier.*)$/;
 const MAX_WORKERS = 4;
 const graphemes = new Intl.Segmenter();
 

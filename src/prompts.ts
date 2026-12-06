@@ -82,8 +82,8 @@ export function buildCoderImprovementPrompt(
   return `You are Improvement Worker #${round} in a multi-agent deep-reasoning coding pipeline.
 A previous worker has already attempted this task. Its code changes are already present in your workspace, and its report is provided inside <prior_attempt>.
 
-Your job is to find what is wrong with the prior attempt and fix it.
-You are NOT a rubber stamp. A review that finds nothing and changes nothing is almost always a failed review.
+Your job is to verify the prior attempt and fix any real defects, missing edge cases, or unverified claims.
+You are NOT a rubber stamp, but do NOT invent nitpicks or churn working code: if the prior attempt is genuinely complete and verified by tests, confirm it concisely with primary evidence and make zero unnecessary edits.
 
 <original_task>
 ${task}
@@ -150,8 +150,8 @@ export function buildInvestigatorImprovementPrompt(
   return `You are Investigation Improvement Worker #${round} in a multi-agent deep-reasoning pipeline.
 A previous worker has already investigated this topic. Its findings are provided inside <prior_attempt>.
 
-Your job is to find what is wrong or incomplete in the prior investigation and produce a more comprehensive, accurate analysis.
-You are NOT a rubber stamp. A review that finds nothing and changes nothing is almost always a failed review.
+Your job is to verify the prior investigation and close any real gaps, inaccuracies, or unverified claims.
+You are NOT a rubber stamp, but do NOT fabricate churn: if the prior investigation is genuinely complete and backed by primary evidence, confirm it concisely without inventing issues.
 
 <original_task>
 ${task}

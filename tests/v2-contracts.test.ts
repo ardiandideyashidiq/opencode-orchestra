@@ -98,6 +98,7 @@ describe("V2 Contracts", () => {
     expect(isReadOnlyBlockedTool("boost")).toBe(true);
     expect(isReadOnlyBlockedTool("teamwork")).toBe(true);
     expect(isReadOnlyBlockedTool("swarm")).toBe(true);
+    expect(isReadOnlyBlockedTool("swarm_spawn")).toBe(true);
     expect(isReadOnlyBlockedTool("read_file")).toBe(false);
   });
 
@@ -414,5 +415,56 @@ describe("V2 Contracts", () => {
       "s1",
     );
     expect(ctx).toContain("keep API backward-compatible");
+  });
+
+  test("plugin registers built-in skills and compaction hook preserves swarm identity", async () => {
+    const storage = createMemoryStorage();
+    const registeredSkills: string[] = [];
+    const hooks = new Map<string, (event: any) => Promise<void>>();
+
+    const fakeCtx: any = {
+      options: {},
+      location: { directory: "/tmp/proj" },
+      storage,
+      skill: {
+        async transform(cb: (editor: any) => void) {
+          cb({
+            add(skill: { name: string }) {
+              registeredSkills.push(skill.name);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+      },
+      session: {
+        async hook(name: string, fn: (event: any) => Promise<void>) {
+          hooks.set(name, fn);
+          return { dispose: async () => {} };
+        },
+        async prompt() {},
+        async synthetic() {},
+      },
+      command: { async transform() { return { dispose: async () => {} }; } },
+      tool: { async transform() { return { dispose: async () => {} }; } },
+    };
+
+    const cleanup = await plugin.setup(fakeCtx);
+    try {
+      expect(registeredSkills).toEqual([
+        "orchestra-dispatch",
+        "orchestra-swarm-protocol",
+        "orchestra-verification-discipline",
+      ]);
+      expect(hooks.has("compaction")).toBe(true);
+      expect(hooks.has("retry")).toBe(true);
+
+      registerSwarmWorkerSession("worker-sess-1", "b-compact", "worker-1", 3);
+      const evt = { sessionID: "worker-sess-1", system: [] as Array<{ type: string; text: string }> };
+      await hooks.get("compaction")!(evt);
+      expect(evt.system[0]?.text).toContain('boardId="b-compact"');
+      expect(evt.system[0]?.text).toContain('workerId="worker-1"');
+    } finally {
+      await cleanup?.();
+    }
   });
 });
