@@ -4,6 +4,7 @@ export type VerificationMode = "coder" | "investigate" | "review" | "generic";
 export interface VerificationOutcome {
   status: "verified" | "blocked" | "inconclusive";
   detail: string;
+  verifiedAnswer?: string;
 }
 
 export interface CompletionSession {
@@ -27,12 +28,33 @@ export function completionMessage(
   report: string,
   outcome: VerificationOutcome,
 ): string {
+  if (outcome.status === "blocked") {
+    return [
+      `[Orchestra ${role} run ${runID} finished: Bounded by a blocker]`,
+      `Original task: ${task}`,
+      ...(outcome.detail ? [`Blocker: ${outcome.detail}`] : []),
+      "",
+      "State the specific blocker and what is needed to proceed, plainly and directly, and nothing else.",
+    ].join("\n");
+  }
+
+  if (outcome.status === "verified" && outcome.verifiedAnswer?.trim()) {
+    return [
+      `[Orchestra ${role} run ${runID} finished: Independent verification passed]`,
+      `Original task: ${task}`,
+      "",
+      "Independent verification passed. Reply directly to the user with the verified answer below (in the language of the task), omitting process narration:",
+      "",
+      "<verified_answer>",
+      outcome.verifiedAnswer.trim(),
+      "</verified_answer>",
+    ].join("\n");
+  }
+
   const header =
     outcome.status === "verified"
       ? "Independent verification passed"
-      : outcome.status === "blocked"
-        ? "Bounded by a blocker"
-        : "Final evidence check required";
+      : "Final evidence check required";
   return [
     `[Orchestra ${role} run ${runID} finished: ${header}]`,
     `Original task: ${task}`,

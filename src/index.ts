@@ -215,11 +215,145 @@ export default Plugin.define({
         maxVerificationRounds: pluginCfg.maxExtraVerificationRounds + 1,
         ...(modelOverride ? { modelOverride } : {}),
       });
-      if (!result.blocked) return { status: "verified", detail: "" };
+      if (!result.blocked) {
+        return {
+          status: "verified",
+          detail: "",
+          ...(result.answer ? { verifiedAnswer: result.answer } : {}),
+        };
+      }
       return {
         status: "blocked",
         detail: result.blockers.join("; "),
       };
+    };
+
+    const launchBoost = (params: {
+      sessionID: string;
+      task: string;
+      mode: BoostMode;
+      rounds?: number;
+      modelOverride?: ModelRef;
+      additionalContext?: string;
+      continueSessionID?: string;
+    }): string => {
+      let report = "";
+      let resolvedBoostMode: string = params.mode;
+      return dispatchBackground({
+        session: ctx.session,
+        sessionID: params.sessionID,
+        role: "boost",
+        task: params.task,
+        run: async () => {
+          const result = await runBoostPipeline(ctx.session, {
+            sessionID: params.sessionID,
+            task: params.task,
+            additionalContext: params.additionalContext,
+            continueSessionID: params.continueSessionID,
+            mode: params.mode,
+            improvementRounds: params.rounds ?? pluginCfg.improvementRounds,
+            maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
+            modelOverride: params.modelOverride,
+          });
+          resolvedBoostMode = result.mode;
+          report = formatBoostOutput(result);
+          return report;
+        },
+        verify: () =>
+          runVerifier(
+            params.sessionID,
+            params.task,
+            report,
+            verificationMode(resolvedBoostMode),
+            params.modelOverride,
+            "Boost Final Verifier",
+          ),
+      });
+    };
+
+    const launchTeamwork = (params: {
+      sessionID: string;
+      task: string;
+      mode: TeamworkMode;
+      qaRounds?: number;
+      workers?: number;
+      scopingContext?: string;
+      modelOverride?: ModelRef;
+      additionalContext?: string;
+    }): string => {
+      let report = "";
+      let resolvedTeamworkMode: string = params.mode;
+      return dispatchBackground({
+        session: ctx.session,
+        sessionID: params.sessionID,
+        role: "teamwork",
+        task: params.task,
+        run: async () => {
+          const result = await runTeamworkPipeline(ctx.session, {
+            sessionID: params.sessionID,
+            task: params.task,
+            additionalContext: params.additionalContext,
+            mode: params.mode,
+            maxQaRounds: params.qaRounds ?? pluginCfg.teamworkQaRounds,
+            workers: params.workers ?? pluginCfg.teamworkWorkers,
+            scopingContext: params.scopingContext,
+            storage: ctx.storage,
+            modelOverride: params.modelOverride,
+          });
+          resolvedTeamworkMode = result.mode;
+          report = formatTeamworkOutput(result);
+          return report;
+        },
+        verify: () =>
+          runVerifier(
+            params.sessionID,
+            params.task,
+            report,
+            verificationMode(resolvedTeamworkMode),
+            params.modelOverride,
+          ),
+      });
+    };
+
+    const launchSwarm = (params: {
+      sessionID: string;
+      task: string;
+      mode: SwarmMode;
+      workers?: number;
+      useWorktree?: boolean;
+      modelOverride?: ModelRef;
+      additionalContext?: string;
+    }): string => {
+      let report = "";
+      return dispatchBackground({
+        session: ctx.session,
+        sessionID: params.sessionID,
+        role: "swarm",
+        task: params.task,
+        run: async () => {
+          const result = await runSwarmPipeline(ctx.session, {
+            sessionID: params.sessionID,
+            task: params.task,
+            additionalContext: params.additionalContext,
+            mode: params.mode,
+            workers: params.workers ?? pluginCfg.swarmWorkers,
+            useWorktree: params.useWorktree ?? false,
+            storage: ctx.storage,
+            worktree: ctx.worktree,
+            modelOverride: params.modelOverride,
+          });
+          report = formatSwarmOutput(result);
+          return report;
+        },
+        verify: () =>
+          runVerifier(
+            params.sessionID,
+            params.task,
+            report,
+            "generic",
+            params.modelOverride,
+          ),
+      });
     };
 
     const dispatched = (role: string, runID: string) => ({
@@ -233,22 +367,26 @@ export default Plugin.define({
           "Run multi-agent deep reasoning (Layer 0 + adversarial improvement + orchestrator verification) using the active model.",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseBoostArgs(prompt.text ?? "");
-          const baseArgs = {
-            ...(parsed.task ? { task: parsed.task } : {}),
-            mode: parsed.mode === "auto" ? pluginCfg.defaultMode : parsed.mode,
-            rounds: parsed.rounds ?? pluginCfg.improvementRounds,
-            ...(formatModelSpec(parsed.modelOverride ?? pluginCfg.modelOverride)
-              ? {
-                  model: formatModelSpec(
-                    parsed.modelOverride ?? pluginCfg.modelOverride,
-                  ),
-                }
-              : {}),
-          };
+          const effectiveMode =
+            parsed.mode === "auto" ? pluginCfg.defaultMode : parsed.mode;
+          const modelOverride = parsed.modelOverride ?? pluginCfg.modelOverride;
+          if (parsed.task) {
+            const runID = launchBoost({
+              sessionID,
+              task: parsed.task,
+              mode: effectiveMode,
+              rounds: parsed.rounds ?? pluginCfg.improvementRounds,
+              modelOverride,
+            });
+            await ctx.session.synthetic({
+              sessionID,
+              resume: false,
+              text: `[Orchestra] Dispatched ${runID} directly (mode=${effectiveMode}). Results will arrive automatically when complete.`,
+            });
+            return;
+          }
           registerCoordinatorSession(sessionID, "boost", {
-            directive: parsed.task
-              ? dispatchDirective("boost", baseArgs, verificationMode(parsed.mode), false)
-              : EMPTY_TASK_DIRECTIVE.boost,
+            directive: EMPTY_TASK_DIRECTIVE.boost,
           });
           await ctx.session.prompt({
             ...prompt,
@@ -265,25 +403,39 @@ export default Plugin.define({
           "Run role-based Teamwork multi-agent orchestration (SWE Light, Review Track, Audit Track, Duo Discovery, or Colosseum + Verifier + Judge).",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseTeamworkArgs(prompt.text ?? "");
+          const effectiveMode =
+            parsed.mode === "auto"
+              ? pluginCfg.teamworkDefaultMode
+              : parsed.mode;
+          const modelOverride = parsed.modelOverride ?? pluginCfg.modelOverride;
+          if (parsed.task && parsed.skipInterview) {
+            const runID = launchTeamwork({
+              sessionID,
+              task: parsed.task,
+              mode: effectiveMode,
+              qaRounds: parsed.qaRounds ?? pluginCfg.teamworkQaRounds,
+              workers: parsed.workers ?? pluginCfg.teamworkWorkers,
+              modelOverride,
+            });
+            await ctx.session.synthetic({
+              sessionID,
+              resume: false,
+              text: `[Orchestra] Dispatched ${runID} directly (mode=${effectiveMode}). Results will arrive automatically when complete.`,
+            });
+            return;
+          }
           const baseArgs = {
             ...(parsed.task ? { task: parsed.task } : {}),
-            mode:
-              parsed.mode === "auto"
-                ? pluginCfg.teamworkDefaultMode
-                : parsed.mode,
+            mode: effectiveMode,
             qaRounds: parsed.qaRounds ?? pluginCfg.teamworkQaRounds,
             workers: parsed.workers ?? pluginCfg.teamworkWorkers,
-            ...(formatModelSpec(parsed.modelOverride ?? pluginCfg.modelOverride)
-              ? {
-                  model: formatModelSpec(
-                    parsed.modelOverride ?? pluginCfg.modelOverride,
-                  ),
-                }
+            ...(formatModelSpec(modelOverride)
+              ? { model: formatModelSpec(modelOverride) }
               : {}),
           };
           registerCoordinatorSession(sessionID, "teamwork", {
             directive: parsed.task
-              ? dispatchDirective("teamwork", baseArgs, verificationMode(parsed.mode), !parsed.skipInterview)
+              ? dispatchDirective("teamwork", baseArgs, verificationMode(effectiveMode), true)
               : EMPTY_TASK_DIRECTIVE.teamwork,
           });
           await ctx.session.prompt({
@@ -301,26 +453,27 @@ export default Plugin.define({
           "Run parallel Swarm multi-agent orchestration (Swarm Orchestrator fan-out or Pipeline Conductor multi-stage + Blackboard + Synthesizer).",
         execute: async ({ sessionID, prompt, delivery }) => {
           const parsed = parseSwarmArgs(prompt.text ?? "");
-          const baseArgs = {
-            ...(parsed.task ? { task: parsed.task } : {}),
-            mode:
-              parsed.mode === "auto"
-                ? pluginCfg.swarmDefaultMode
-                : parsed.mode,
-            workers: parsed.workers ?? pluginCfg.swarmWorkers,
-            ...(parsed.useWorktree ? { useWorktree: true } : {}),
-            ...(formatModelSpec(parsed.modelOverride ?? pluginCfg.modelOverride)
-              ? {
-                  model: formatModelSpec(
-                    parsed.modelOverride ?? pluginCfg.modelOverride,
-                  ),
-                }
-              : {}),
-          };
+          const effectiveMode =
+            parsed.mode === "auto" ? pluginCfg.swarmDefaultMode : parsed.mode;
+          const modelOverride = parsed.modelOverride ?? pluginCfg.modelOverride;
+          if (parsed.task) {
+            const runID = launchSwarm({
+              sessionID,
+              task: parsed.task,
+              mode: effectiveMode,
+              workers: parsed.workers ?? pluginCfg.swarmWorkers,
+              useWorktree: parsed.useWorktree,
+              modelOverride,
+            });
+            await ctx.session.synthetic({
+              sessionID,
+              resume: false,
+              text: `[Orchestra] Dispatched ${runID} directly (mode=${effectiveMode}). Results will arrive automatically when complete.`,
+            });
+            return;
+          }
           registerCoordinatorSession(sessionID, "swarm", {
-            directive: parsed.task
-              ? dispatchDirective("swarm", baseArgs, "generic", false)
-              : EMPTY_TASK_DIRECTIVE.swarm,
+            directive: EMPTY_TASK_DIRECTIVE.swarm,
           });
           await ctx.session.prompt({
             ...prompt,

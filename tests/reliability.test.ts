@@ -284,6 +284,7 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
     const commands = new Map<string, { execute: (input: any) => Promise<void> }>();
     const tools = new Map<string, { execute: (input: any, ctx: any) => Promise<any> }>();
     const prompted: Array<{ sessionID: string; text: string }> = [];
+    const synthetics: Array<{ sessionID: string; text: string; resume: boolean }> = [];
     let commandReloaded = false;
     let toolReloaded = false;
     const storage = createMemoryStorage();
@@ -301,6 +302,10 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       session: {
         async prompt(input: { sessionID: string; text: string }) {
           prompted.push({ sessionID: input.sessionID, text: input.text });
+          return {};
+        },
+        async synthetic(input: { sessionID: string; text: string; resume: boolean }) {
+          synthetics.push(input);
           return {};
         },
       },
@@ -345,7 +350,7 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       "teamwork",
     ]);
 
-    // /teamwork with interview vs --no-interview
+    // /teamwork with interview uses prompt; --no-interview dispatches directly via synthetic
     await commands.get("teamwork")!.execute({
       sessionID: "s1",
       prompt: { text: "Build auth" },
@@ -357,24 +362,29 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       delivery: "steer",
     });
     expect(prompted[0].text).toBe("Build auth");
-    expect(prompted[1].text).toBe("--no-interview Build auth");
+    expect(synthetics[0].resume).toBe(false);
+    expect(synthetics[0].text).toContain("Dispatched teamwork-");
 
-    // /swarm --worktree emits useWorktree: true
+    // /swarm --worktree dispatches directly via synthetic
     await commands.get("swarm")!.execute({
       sessionID: "s1",
       prompt: { text: "--worktree Audit src" },
       delivery: "steer",
     });
-    expect(prompted[2].text).toBe("--worktree Audit src");
+    expect(synthetics[1].resume).toBe(false);
+    expect(synthetics[1].text).toContain("Dispatched swarm-");
 
+    // /boost with task dispatches directly via synthetic (no 2-hop prompt)
     const original = "Why is charging wrong?\ncat /sys/devices/platform/charger/bypass_charger\n0";
     await commands.get("boost")!.execute({
       sessionID: "battery",
       prompt: { text: original },
       delivery: "steer",
     });
-    expect(prompted[3].text).toBe(original);
-    expect(prompted[3].text).not.toContain("You are the **Boost Orchestrator**");
+    expect(synthetics[2].sessionID).toBe("battery");
+    expect(synthetics[2].resume).toBe(false);
+    expect(synthetics[2].text).toContain("Dispatched boost-");
+    expect(prompted).toHaveLength(1);
 
     // swarm_board_post + swarm_board_read round-trip
     const postRes = await tools.get("swarm_board_post")!.execute(
