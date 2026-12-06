@@ -114,7 +114,8 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
 }
 
 function verificationMode(requested: string): VerificationMode {
-  if (requested === "swe") return "coder";
+  if (requested === "swe" || requested === "swe_light") return "coder";
+  if (requested === "document_review") return "review";
   return requested === "investigate" || requested === "review" || requested === "coder"
     ? requested
     : "generic";
@@ -637,7 +638,7 @@ export default Plugin.define({
             },
             mode: {
               type: "string",
-              enum: ["auto", "swe", "review", "audit", "discover", "colosseum"],
+              enum: ["auto", "swe", "swe_light", "review", "document_review", "audit", "discover", "colosseum"],
               description:
                 "Teamwork track: auto (default), swe, review, audit, discover, or colosseum.",
             },

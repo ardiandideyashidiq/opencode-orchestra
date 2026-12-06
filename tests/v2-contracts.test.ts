@@ -1,14 +1,26 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { checkPeerWait, parseMentions, postToBoard, type PluginStorage } from "../src/board.js";
+import {
+  checkPeerWait,
+  parseMentions,
+  postToBoard,
+  readBoardBySeqs,
+  type PluginStorage,
+} from "../src/board.js";
 import { extractConversationContext } from "../src/context.js";
 import { completionMessage, createRunRegistry, dispatchBackground } from "../src/dispatch.js";
 import plugin from "../src/index.js";
-import { parseBoostArgs, parseTeamworkClassifierDecision } from "../src/parser.js";
+import {
+  parseBoostArgs,
+  parseTeamworkArgs,
+  parseTeamworkClassifierDecision,
+} from "../src/parser.js";
 import {
   applyContextHook,
   applyIdleParkGuardHook,
   isReadOnlyBlockedTool,
+  recordWorkerTurn,
   registerSwarmWorkerSession,
+  registerWorkerTurnLimit,
   resetSessionRegistry,
 } from "../src/session-registry.js";
 import { createSwarmControlPlane } from "../src/swarm-control.js";
@@ -467,5 +479,22 @@ describe("V2 Contracts", () => {
     } finally {
       await cleanup?.();
     }
+  });
+
+  test("2.2.0: readBoardBySeqs, turn-limit guard, and swe_light / document_review flags", async () => {
+    const storage = createMemoryStorage();
+    await postToBoard(storage, "b-seqs", { author: "a", message: "one" });
+    await postToBoard(storage, "b-seqs", { author: "b", message: "two" });
+    await postToBoard(storage, "b-seqs", { author: "c", message: "three" });
+    const picked = await readBoardBySeqs(storage, "b-seqs", [1, 3]);
+    expect(picked.map((p) => p.seq)).toEqual([1, 3]);
+
+    registerWorkerTurnLimit("bounded-1", 2);
+    expect(recordWorkerTurn("bounded-1")?.exceeded).toBe(false);
+    expect(recordWorkerTurn("bounded-1")?.exceeded).toBe(false);
+    expect(recordWorkerTurn("bounded-1")?.exceeded).toBe(true);
+
+    expect(parseTeamworkArgs("--swe-light Fix typo").mode).toBe("swe_light");
+    expect(parseTeamworkArgs("--doc-review Audit RFC").mode).toBe("document_review");
   });
 });

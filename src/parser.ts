@@ -237,13 +237,17 @@ export function parseVerificationDecision(output: string): {
 export type TeamworkMode =
   | "auto"
   | "swe"
+  | "swe_light"
   | "review"
+  | "document_review"
   | "colosseum"
   | "discover"
   | "audit";
 export type ResolvedTeamworkMode =
   | "swe"
+  | "swe_light"
   | "review"
+  | "document_review"
   | "colosseum"
   | "discover"
   | "audit";
@@ -273,8 +277,16 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
       mode = "swe";
       return true;
     }
+    if (tok === "--swe-light" || tok === "--light") {
+      mode = "swe_light";
+      return true;
+    }
     if (tok === "--review" || tok === "-r") {
       mode = "review";
+      return true;
+    }
+    if (tok === "--doc-review" || tok === "--document-review") {
+      mode = "document_review";
       return true;
     }
     if (tok === "--colosseum" || tok === "-c") {
@@ -294,7 +306,9 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
       if (
         m === "auto" ||
         m === "swe" ||
+        m === "swe_light" ||
         m === "review" ||
+        m === "document_review" ||
         m === "colosseum" ||
         m === "discover" ||
         m === "audit"
@@ -397,7 +411,9 @@ export function parseTeamworkClassifierDecision(
   if (/\bcolosseum\b/.test(normalized)) return "colosseum";
   if (/\bdiscover\b/.test(normalized)) return "discover";
   if (/\baudit\b/.test(normalized)) return "audit";
+  if (/\bdocument_review\b/.test(normalized)) return "document_review";
   if (/\breview\b/.test(normalized)) return "review";
+  if (/\bswe_light\b/.test(normalized)) return "swe_light";
   if (/\bswe\b/.test(normalized)) return "swe";
   return heuristicClassifyTeamwork(fallbackTask);
 }

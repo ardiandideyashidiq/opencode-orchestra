@@ -494,6 +494,87 @@ export async function runTeamworkPipeline(
   await persist(mode, "running", [{ name: "track_selected", status: "done" }]);
 
   try {
+    if (mode === "swe_light") {
+      await onProgress?.("Teamwork SWE Light: Dispatching Implementer...");
+      const implRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Implementer (Light)",
+        buildTeamworkImplementerPrompt(task, contextBlocks),
+        modelOverride,
+        signal,
+      );
+      childSessionIDs.push(implRes.sessionID);
+      await onProgress?.("Teamwork SWE Light: Dispatching Gate Reviewer...");
+      const revRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Reviewer (Light)",
+        buildTeamworkReviewerPrompt(task, implRes.text, contextBlocks),
+        modelOverride,
+        signal,
+        undefined,
+        undefined,
+        { readOnly: true },
+      );
+      childSessionIDs.push(revRes.sessionID);
+      const revDecision = parseVerificationDecision(revRes.text);
+      const gateVerdict = revDecision.passed ? "PASS" : "FAIL";
+      await persist(mode, "completed", [
+        { name: "track_selected", status: "done" },
+        { name: "implement", status: "done" },
+        { name: "review_gate", status: revDecision.passed ? "done" : "failed" },
+      ]);
+      return {
+        runId,
+        mode,
+        qaRoundsExecuted: 0,
+        childSessionIDs,
+        report: `${implRes.text}\n\n---\n### Light Review Gate (${gateVerdict})\n${revRes.text}`,
+        gateVerdict,
+        gateSummary: revDecision.reason || `Light review gate: ${gateVerdict}`,
+      };
+    }
+
+    if (mode === "document_review") {
+      await onProgress?.("Teamwork Document Review: Dispatching Spec/Document Reviewer...");
+      const docPrompt = [
+        "You are a Teamwork agent with role: **document_reviewer** (Document & Spec Review Track).",
+        "Do NOT modify repository files. Audit the target document/spec for:",
+        "1. Internal contradictions, ambiguous requirements, or missing edge cases.",
+        "2. Claims that contradict the actual codebase (verify cited paths/symbols).",
+        "3. Actionable, prioritized recommendations (Critical / Major / Minor).",
+        "",
+        `<original_task>\n${task}\n</original_task>`,
+        ...(contextBlocks ? ["", contextBlocks] : []),
+      ].join("\n");
+      const docRes = await runIsolatedWorker(
+        sessionClient,
+        sessionID,
+        "Teamwork Document Reviewer",
+        docPrompt,
+        modelOverride,
+        signal,
+        undefined,
+        undefined,
+        { readOnly: true },
+      );
+      childSessionIDs.push(docRes.sessionID);
+      await persist(mode, "completed", [
+        { name: "track_selected", status: "done" },
+        { name: "document_review", status: "done" },
+      ]);
+      return {
+        runId,
+        mode,
+        qaRoundsExecuted: 0,
+        childSessionIDs,
+        report: docRes.text,
+        gateVerdict: "N/A",
+        gateSummary: "Document/spec review completed.",
+      };
+    }
+
     if (mode === "discover") {
       await onProgress?.(
         "Teamwork Duo Discovery: Dispatching Explorer & Empirical Challenger in parallel...",
