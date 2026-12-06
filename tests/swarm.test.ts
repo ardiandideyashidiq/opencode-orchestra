@@ -312,7 +312,10 @@ describe("runSwarmPipeline", () => {
     expect(res.worktreesUsed).toBe(2);
     expect(res.boardPostsCount).toBe(1);
     expect(createdWorktrees).toHaveLength(2);
-    expect(removedWorktrees).toEqual(createdWorktrees);
+    // Successful runs preserve worktrees for review/merge instead of force-deleting edits
+    expect(removedWorktrees).toEqual([]);
+    expect(res.report).toContain("Preserved Worker Worktrees");
+    expect(res.report).toContain(createdWorktrees[0]);
     // Worker sessions use worktree location (omitting parentID); Synthesizer uses parentID
     expect(createInputs[0].location?.directory).toBe(createdWorktrees[0]);
     expect(createInputs[0].parentID).toBeUndefined();
@@ -417,11 +420,12 @@ describe("runSwarmPipeline", () => {
       },
     });
 
-    expect(res.report).toBe("Degraded Pipeline Synthesis");
+    expect(res.report).toContain("Degraded Pipeline Synthesis");
+    expect(res.report).toContain("Preserved Worker Worktrees");
     expect(res.blackboard).toContain("Failed (continuing to Synthesizer):");
     expect(res.blackboard).toContain("critique worker crashed");
     expect(res.blackboard).toContain("_(shared workspace fallback)_");
-    expect(removed).toHaveLength(1);
+    expect(removed).toHaveLength(0);
   });
 
   test("records shared workspace fallback on blackboard when --worktree is set but projectID is unavailable", async () => {

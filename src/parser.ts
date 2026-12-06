@@ -112,9 +112,13 @@ export function parseBoostArgs(raw: string): ParsedBoostArgs {
       return true;
     }
     if ((tok === "--rounds" || tok === "-r") && peekNext() !== undefined) {
-      const n = parseStrictInt(consumeNext());
-      if (n !== undefined && n >= 0 && n <= 5) rounds = n;
-      return true;
+      const n = parseStrictInt(peekNext() ?? "");
+      if (n !== undefined && n >= 0 && n <= 5) {
+        consumeNext();
+        rounds = n;
+        return true;
+      }
+      return false;
     }
     if (tok.startsWith("--model=")) {
       const parsed = parseModelRef(tok.slice("--model=".length));
@@ -122,9 +126,13 @@ export function parseBoostArgs(raw: string): ParsedBoostArgs {
       return true;
     }
     if ((tok === "--model" || tok === "-m") && peekNext() !== undefined) {
-      const parsed = parseModelRef(consumeNext());
-      if (parsed) modelOverride = parsed;
-      return true;
+      const parsed = parseModelRef(peekNext());
+      if (parsed) {
+        consumeNext();
+        modelOverride = parsed;
+        return true;
+      }
+      return false;
     }
     return false;
   });
@@ -301,9 +309,13 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
       return true;
     }
     if (tok === "--qa-rounds" && peekNext() !== undefined) {
-      const n = parseStrictInt(consumeNext());
-      if (n !== undefined && n >= 0 && n <= 3) qaRounds = n;
-      return true;
+      const n = parseStrictInt(peekNext() ?? "");
+      if (n !== undefined && n >= 0 && n <= 3) {
+        consumeNext();
+        qaRounds = n;
+        return true;
+      }
+      return false;
     }
     if (tok.startsWith("--workers=")) {
       const n = parseStrictInt(tok.slice("--workers=".length));
@@ -311,9 +323,13 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
       return true;
     }
     if ((tok === "--workers" || tok === "-w") && peekNext() !== undefined) {
-      const n = parseStrictInt(consumeNext());
-      if (n !== undefined && n >= 2 && n <= 5) workers = n;
-      return true;
+      const n = parseStrictInt(peekNext() ?? "");
+      if (n !== undefined && n >= 2 && n <= 5) {
+        consumeNext();
+        workers = n;
+        return true;
+      }
+      return false;
     }
     if (tok.startsWith("--model=")) {
       const parsed = parseModelRef(tok.slice("--model=".length));
@@ -325,9 +341,13 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
       return true;
     }
     if ((tok === "--model" || tok === "-m") && peekNext() !== undefined) {
-      const parsed = parseModelRef(consumeNext());
-      if (parsed) modelOverride = parsed;
-      return true;
+      const parsed = parseModelRef(peekNext());
+      if (parsed) {
+        consumeNext();
+        modelOverride = parsed;
+        return true;
+      }
+      return false;
     }
     return false;
   });
@@ -374,11 +394,11 @@ export function parseTeamworkClassifierDecision(
   fallbackTask: string,
 ): ResolvedTeamworkMode {
   const normalized = output.trim().toLowerCase();
-  if (normalized.includes("colosseum")) return "colosseum";
-  if (normalized.includes("discover")) return "discover";
-  if (normalized.includes("audit")) return "audit";
-  if (normalized.includes("review")) return "review";
-  if (normalized.includes("swe")) return "swe";
+  if (/\bcolosseum\b/.test(normalized)) return "colosseum";
+  if (/\bdiscover\b/.test(normalized)) return "discover";
+  if (/\baudit\b/.test(normalized)) return "audit";
+  if (/\breview\b/.test(normalized)) return "review";
+  if (/\bswe\b/.test(normalized)) return "swe";
   return heuristicClassifyTeamwork(fallbackTask);
 }
 
@@ -421,9 +441,13 @@ export function parseSwarmArgs(raw: string): ParsedSwarmArgs {
       return true;
     }
     if ((tok === "--workers" || tok === "-w") && peekNext() !== undefined) {
-      const n = parseStrictInt(consumeNext());
-      if (n !== undefined && n >= 2 && n <= 6) workers = n;
-      return true;
+      const n = parseStrictInt(peekNext() ?? "");
+      if (n !== undefined && n >= 2 && n <= 6) {
+        consumeNext();
+        workers = n;
+        return true;
+      }
+      return false;
     }
     if (tok === "--worktree" || tok === "--share") {
       useWorktree = true;
@@ -435,9 +459,13 @@ export function parseSwarmArgs(raw: string): ParsedSwarmArgs {
       return true;
     }
     if ((tok === "--model" || tok === "-m") && peekNext() !== undefined) {
-      const parsed = parseModelRef(consumeNext());
-      if (parsed) modelOverride = parsed;
-      return true;
+      const parsed = parseModelRef(peekNext());
+      if (parsed) {
+        consumeNext();
+        modelOverride = parsed;
+        return true;
+      }
+      return false;
     }
     return false;
   });

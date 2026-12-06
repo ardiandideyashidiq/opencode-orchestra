@@ -28,6 +28,7 @@ import {
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
+  markSwarmWorkerRead,
   registerCoordinatorSession,
   resetSessionRegistry,
   unregisterCoordinatorSession,
@@ -102,6 +103,7 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
 }
 
 function verificationMode(requested: string): VerificationMode {
+  if (requested === "swe") return "coder";
   return requested === "investigate" || requested === "review" || requested === "coder"
     ? requested
     : "generic";
@@ -386,6 +388,7 @@ export default Plugin.define({
             parseModelRef(input.model) ?? pluginCfg.modelOverride;
           const requestedMode = input.mode ?? pluginCfg.defaultMode;
           let report = "";
+          let resolvedBoostMode: string = requestedMode;
           const runID = dispatchBackground({
             session: ctx.session,
             sessionID: context.sessionID,
@@ -402,6 +405,7 @@ export default Plugin.define({
                 maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
                 modelOverride,
               });
+              resolvedBoostMode = result.mode;
               report = formatBoostOutput(result);
               return report;
             },
@@ -410,7 +414,7 @@ export default Plugin.define({
                 context.sessionID,
                 input.task,
                 report,
-                verificationMode(requestedMode),
+                verificationMode(resolvedBoostMode),
                 modelOverride,
                 "Boost Final Verifier",
               ),
@@ -481,6 +485,7 @@ export default Plugin.define({
             parseModelRef(input.model) ?? pluginCfg.modelOverride;
           const requestedMode = input.mode ?? pluginCfg.teamworkDefaultMode;
           let report = "";
+          let resolvedTeamworkMode: string = requestedMode;
           const runID = dispatchBackground({
             session: ctx.session,
             sessionID: context.sessionID,
@@ -498,6 +503,7 @@ export default Plugin.define({
                 storage: ctx.storage,
                 modelOverride,
               });
+              resolvedTeamworkMode = result.mode;
               report = formatTeamworkOutput(result);
               return report;
             },
@@ -506,7 +512,7 @@ export default Plugin.define({
                 context.sessionID,
                 input.task,
                 report,
-                verificationMode(requestedMode),
+                verificationMode(resolvedTeamworkMode),
                 modelOverride,
               ),
           });
@@ -614,6 +620,10 @@ export default Plugin.define({
               type: "string",
               description: "Optional recipient (e.g. all, worker-2, coordinator).",
             },
+            channel: {
+              type: "string",
+              description: "Optional topic channel name (default: general).",
+            },
             message: {
               type: "string",
               description: "Concise status, finding, or blocker to share.",
@@ -627,16 +637,18 @@ export default Plugin.define({
             boardId: string;
             author: string;
             to?: string;
+            channel?: string;
             message: string;
           };
           const post = await postToBoard(ctx.storage, input.boardId, {
             author: input.author,
             to: input.to,
+            channel: input.channel,
             message: input.message,
           });
           advanceSwarmWorkerOnOwnPost(input.boardId, input.author, post.seq);
           return {
-            content: `Posted #${post.seq} to board ${input.boardId}.`,
+            content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}.`,
           };
         },
       });
@@ -652,6 +664,14 @@ export default Plugin.define({
               type: "string",
               description: "The Swarm board identifier provided in your prompt.",
             },
+            workerId: {
+              type: "string",
+              description: "Optional worker ID to advance your read cursor.",
+            },
+            channel: {
+              type: "string",
+              description: "Optional topic channel filter.",
+            },
             afterSeq: {
               type: "integer",
               minimum: 0,
@@ -664,13 +684,20 @@ export default Plugin.define({
         execute: async (rawInput) => {
           const input = rawInput as {
             boardId: string;
+            workerId?: string;
+            channel?: string;
             afterSeq?: number;
           };
           const posts = await readBoard(
             ctx.storage,
             input.boardId,
             input.afterSeq ?? 0,
+            input.channel,
           );
+          if (input.workerId && posts.length > 0) {
+            const latestSeq = Math.max(...posts.map((p) => p.seq));
+            markSwarmWorkerRead(input.boardId, input.workerId, latestSeq);
+          }
           if (posts.length === 0) {
             return { content: "(no new posts on board)" };
           }
@@ -678,7 +705,7 @@ export default Plugin.define({
             content: posts
               .map(
                 (p) =>
-                  `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                  `#${p.seq}${p.channel ? ` [#${p.channel}]` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
               )
               .join("\n"),
           };
@@ -745,6 +772,9 @@ export default Plugin.define({
             input.workerId,
             input.afterSeq ?? 0,
           );
+          if (status.latestSeq > 0) {
+            markSwarmWorkerRead(input.boardId, input.workerId, status.latestSeq);
+          }
           if (!status.hasUnreadPeerActivity) {
             return { content: "(no unread peer activity)" };
           }

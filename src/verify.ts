@@ -19,7 +19,7 @@ export interface VerificationResult {
 }
 
 const ANSWER_MARKER = "ANSWER:";
-const SECTION = /^[ \t]*[A-Z][A-Z_ ]*:/;
+const SECTION = /^[ \t]*(?:STATUS|ANSWER|CLAIMS|BLOCKERS|INCORRECT_CLAIMS):/i;
 
 export function buildEvidenceVerificationPrompt(
   task: string,
@@ -97,8 +97,9 @@ async function runVerifier(
   prompt: string,
   options: VerificationOptions,
 ): Promise<{ sessionID: string; text: string }> {
-  if (!sessionClient.get) throw new Error("Verifier requires a session client");
-  const parent = await sessionClient.get({ sessionID: options.sessionID });
+  const parent = sessionClient.get
+    ? await sessionClient.get({ sessionID: options.sessionID }).catch(() => undefined)
+    : undefined;
   const model = options.modelOverride ?? parent?.model;
   const child = await sessionClient.create({
     parentID: options.sessionID,

@@ -312,7 +312,8 @@ export async function runSwarmPipeline(
     signal,
   } = options;
 
-  const workerCount = Math.max(2, Math.min(6, Math.floor(workers)));
+  const safeWorkers = Number.isFinite(workers) ? Math.floor(workers) : 3;
+  const workerCount = Math.max(2, Math.min(6, safeWorkers));
   const childSessionIDs: string[] = [];
   const boardId = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
@@ -372,6 +373,7 @@ export async function runSwarmPipeline(
   );
   const worktreeFallbacks: boolean[] = slices.map(() => false);
   let worktreesUsed = 0;
+  let completedNormally = false;
 
   try {
     if (useWorktree && worktree && effectiveProjectID) {
@@ -610,6 +612,14 @@ export async function runSwarmPipeline(
     );
     childSessionIDs.push(synthRes.sessionID);
 
+    completedNormally = true;
+    const preservedWorktrees = createdWorktrees
+      .filter((wt): wt is { directory: string } => Boolean(wt))
+      .map((wt) => wt.directory);
+    const worktreeNote =
+      preservedWorktrees.length > 0
+        ? `\n\n### Preserved Worker Worktrees (Review & Merge Before Cleanup)\n${preservedWorktrees.map((dir, i) => `- worker-${i + 1}: \`${dir}\``).join("\n")}`
+        : "";
     return {
       boardId,
       boardPostsCount,
@@ -620,10 +630,10 @@ export async function runSwarmPipeline(
       failedWorkers: failed.length,
       childSessionIDs,
       blackboard: finalBlackboard,
-      report: synthRes.text,
+      report: synthRes.text + worktreeNote,
     };
   } finally {
-    if (worktree && effectiveProjectID && worktreesUsed > 0) {
+    if (!completedNormally && worktree && effectiveProjectID && worktreesUsed > 0) {
       await Promise.allSettled(
         createdWorktrees
           .filter((wt): wt is { directory: string } => Boolean(wt))

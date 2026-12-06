@@ -14,8 +14,12 @@ export interface BoardPost {
   timestamp: number;
 }
 
+function normalizeRecipient(value: string): string {
+  return value.trim().replace(/^@+/, "").toLowerCase();
+}
+
 export function parseMentions(message: string): string[] {
-  const matches = message.matchAll(/(?:^|[^a-zA-Z0-9_])@([a-zA-Z0-9_-]+)/g);
+  const matches = message.matchAll(/(?:^|[^a-zA-Z0-9_/])@([a-zA-Z0-9_-]+)(?![/\w-])/g);
   const found = new Set<string>();
   for (const m of matches) {
     if (m[1]) found.add(m[1]);
@@ -143,19 +147,27 @@ export async function checkPeerWait(
   boardId: string,
   workerId: string,
   afterSeq = 0,
+  channel?: string,
 ): Promise<PeerWaitStatus> {
-  const allNew = await readBoard(storage, boardId, afterSeq);
+  const allNew = await readBoard(storage, boardId, afterSeq, channel);
   const latestSeq =
     allNew.length > 0 ? Math.max(afterSeq, ...allNew.map((p) => p.seq)) : afterSeq;
-  const unreadForWorker = allNew.filter(
-    (p) =>
-      p.author !== workerId &&
-      (!p.to ||
-        p.to === "all" ||
-        p.to === workerId ||
-        (Array.isArray(p.mentions) &&
-          (p.mentions.includes(workerId) || p.mentions.includes("all")))),
-  );
+  const targetId = normalizeRecipient(workerId);
+  const unreadForWorker = allNew.filter((p) => {
+    if (normalizeRecipient(p.author) === targetId) return false;
+    const normalizedTo = p.to ? normalizeRecipient(p.to) : "";
+    const normalizedMentions = Array.isArray(p.mentions)
+      ? p.mentions.map(normalizeRecipient)
+      : [];
+    const hasExplicitTarget = Boolean(normalizedTo) || normalizedMentions.length > 0;
+    if (!hasExplicitTarget) return true;
+    return (
+      normalizedTo === "all" ||
+      normalizedTo === targetId ||
+      normalizedMentions.includes(targetId) ||
+      normalizedMentions.includes("all")
+    );
+  });
   return {
     boardId,
     workerId,
