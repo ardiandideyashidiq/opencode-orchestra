@@ -1,0 +1,74 @@
+# Changelog
+
+All notable changes to `opencode-orchestra` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [2.4.1] - 2026-12-06
+
+### Changed
+- Bump package version to `2.4.1`.
+
+## [2.4.0] - 2026-12-06
+
+### Added
+- **Swarm channel lifecycle (`swarm_channel`)**: `create`, `list`, `subscribe`, `unsubscribe`, and `archive` (rejecting new posts to archived channels while keeping history readable), default channel `"main"`, `channel: "*"`, plus `@#channel` and numbered group `@prefix` routing.
+- **Standalone `swarm_title` tool**, `forkFrom` (working-set context fork simulation), and `channels[]` on `swarm_spawn`.
+- **Roster & worktree invariants**: worker name validation (`^[a-z0-9][a-z0-9_-]{0,23}$`), reserved name blocking (`all`, `coordinator`, `coordinator-*`), killed-name immutability, group kill (`<prefix>-1..k`), and automatic `worktree.remove()` on `kill()`/`killAll()`.
+- **Built-in skill `orchestra-swarm-narrator`** for read-only board progress summaries.
+- **Orchestration guardrail hooks**: live `registerWorkerTurnLimit` & `registerExplorationBudget` (80% warning in `context` hook, hard cap in `tool.hook("execute.before")`), plus `registerMaxGeneratorInvocations` (tool stripping + final-turn nudge).
+
+### Fixed
+- `resolveTeamworkMode`, `readPluginConfig`, and `formatTeamworkOutput` now properly route and format `swe_light` and `document_review`.
+- `Boost Orchestrator Verify` now uses `readOnly: mode !== "coder"` so coding verifiers can execute tests.
+- Strengthened `buildCoderImprovementPrompt` with explicit evidence-on-clean reporting and strengthened fallback `[Orchestrator Role Reminder]` against inline pre-work.
+
+## [2.3.0] - 2026-12-06
+
+### Added
+- `swarm_spawn` sharding via `tasks[]` and `n`, per-worker `--worktree` isolation (`useWorktree: true`), and board `title` display in `swarm_board_status`.
+- Verbatim requirement anti-drift audit rules in Teamwork Gate Reviewer prompts.
+
+## [2.2.0] - 2026-12-06
+
+### Added
+- `readBoardBySeqs` (`seqs` parameter on `swarm_board_read`), `swarm_board_status` live status table, `swarm_model` live model switching without killing worker history, and `orchestra-swarm-monitor` stall-detection skill.
+- `tool.hook("execute.before")` defense-in-depth read-only & turn-limit guard.
+- New `/teamwork` tracks: `swe_light` (`--swe-light` / `--light`) and `document_review` (`--doc-review` / `--document-review`).
+
+## [2.1.0] - 2026-12-06
+
+### Added
+- Built-in OpenCode V2 skills via `ctx.skill.transform` (`orchestra-dispatch`, `orchestra-swarm-protocol`, `orchestra-verification-discipline`).
+- `session.hook("compaction")` to preserve active `runID` and Swarm worker identity across compaction.
+- `session.hook("retry")` bounded exponential backoff for transient Swarm worker errors.
+- Automatic `ctx.vcs.diff()` injection into `<workspace_vcs_diff>` for verifiers.
+- Multi-pipeline TUI sidebar support (`Boost`, `Teamwork`, `Swarm`, `Orchestra Verifier`).
+
+### Fixed
+- Blocked `swarm_spawn` in `READ_ONLY_STRIPPED_TOOLS`.
+- Removed adversarial churn pressure from `ImprovementWorker` prompts.
+- Tracked `"failed"` status and board error reporting in `SwarmControlPlane` instead of silently parking crashed workers as `"waiting"`.
+
+## [2.0.0] - 2026-12-06
+
+### Added
+- **Direct slash-command dispatch** for `/boost <task>`, `/swarm <task>`, and `/teamwork --no-interview <task>`, eliminating 2-hop LLM indirection.
+- **Reactive Swarm Control Plane** (`swarm_spawn`, `swarm_status`, `swarm_kill`) with persistent `waiting` workers and reactive `@mention` wakeup via `ctx.session.synthetic({ resume: true })`.
+- **Instance-scoped `RunRegistry`** with `AbortController` propagation, `Cleanup` cancellation, and `orchestra_status` / `orchestra_cancel` tools.
+- Full 5W+1H documentation rewrite (`docs/README.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/reverse-engineering.md`) plus `docs/opencode-v2-api.md` and `docs/v2-redesign.md`.
+- Deterministic V2 contract test suite (`tests/v2-contracts.test.ts`).
+
+### Fixed
+- Synced `swarm_board_post` and `swarm_board_read` schemas (`channel`, `workerId`), wired `markSwarmWorkerRead`, and fixed `!p.to` broadcast override in `checkPeerWait`.
+- Preserved `--worktree` directories on successful Swarm runs instead of force-deleting worker edits in `finally`.
+- Fixed `verificationMode()` for `auto`/`swe`, `parseVerificationOutput` truncation on `NOTE:`/`HTTP:`/`TODO:`, `parseTeamworkClassifierDecision` `"answer"`/`"swe"` substring trap, and invalid flag token swallowing.
+- Hardened read-only isolation on `verifyReportAutomatically` and `READ_ONLY_STRIPPED_TOOLS`, and fixed `experimental.idle` concurrent race & `lastSeenSeq` mutation order.
+- Always merge `parentContext` + `additionalContext` and fixed backwards context scan for tool-heavy sessions.
+
+## [1.1.0] - 2026-12-05
+
+### Added
+- Background Orchestra execution and Boost activity TUI sidebar (`./tui`).

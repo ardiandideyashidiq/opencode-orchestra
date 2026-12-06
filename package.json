@@ -4,7 +4,8 @@
   "description": "Model-agnostic multi-agent orchestration (/boost, /teamwork, /swarm) plugin for OpenCode V2.",
   "type": "module",
   "files": [
-    "dist"
+    "dist",
+    "CHANGELOG.md"
   ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
