@@ -330,6 +330,19 @@ export interface ContextHookEventLike {
  * 1. Strips mutating file-edit tools from read-only worker sessions.
  * 2. Injects live Swarm board-head status into active Swarm worker sessions.
  */
+function stripMutatingAndDelegationTools(
+  tools: Record<string, unknown>,
+  keep?: ReadonlySet<string>,
+): void {
+  for (const name of Object.keys(tools)) {
+    if (keep?.has(name)) continue;
+    const lower = name.toLowerCase();
+    if (isReadOnlyBlockedTool(name) || lower === "subagent" || lower === "task") {
+      delete tools[name];
+    }
+  }
+}
+
 export async function applyContextHook(
   event: ContextHookEventLike,
   storage?: PluginStorage,
@@ -340,7 +353,7 @@ export async function applyContextHook(
     const message = messages[index];
     if (message.role !== "user") continue;
     if (typeof message.metadata?.[ORCHESTRA_COMPLETION] === "string") {
-      for (const name of Object.keys(event.tools)) delete event.tools[name];
+      stripMutatingAndDelegationTools(event.tools);
       event.system.push({
         type: "text",
         text: "This is the Orchestra completion turn. Give only the result or actionable blocker from the verified handoff. Do not do the task again or narrate internal work.",
@@ -350,7 +363,7 @@ export async function applyContextHook(
     break;
   }
   if (pendingRuns.has(event.sessionID)) {
-    for (const name of Object.keys(event.tools)) delete event.tools[name];
+    stripMutatingAndDelegationTools(event.tools);
     event.system.push({ type: "text", text: WAIT_FOR_ORCHESTRA });
     return;
   }
@@ -366,9 +379,7 @@ export async function applyContextHook(
   if (genEntry) {
     genEntry.count += 1;
     if (genEntry.count >= genEntry.maxInvocations) {
-      for (const toolName of Object.keys(event.tools)) {
-        delete event.tools[toolName];
-      }
+      stripMutatingAndDelegationTools(event.tools);
       event.system.push({
         type: "text",
         text: `[Orchestra Max-Turns Guard] You have reached the maximum generator invocations (${genEntry.maxInvocations}). Emit your final report now without calling more tools.`,
@@ -390,11 +401,11 @@ export async function applyContextHook(
       coordinatorSessions.delete(event.sessionID);
     } else {
       if (coordinatorMeta.directive) {
-        for (const name of Object.keys(event.tools)) {
-          if (name !== coordinatorMeta.role && !coordinatorMeta.allowedTools?.has(name)) {
-            delete event.tools[name];
-          }
-        }
+        const keep = new Set<string>([
+          coordinatorMeta.role,
+          ...(coordinatorMeta.allowedTools ?? []),
+        ]);
+        stripMutatingAndDelegationTools(event.tools, keep);
       }
       coordinatorMeta.injections += 1;
       event.system.push({

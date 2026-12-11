@@ -195,8 +195,8 @@ function dispatchDirective(
   return [
     `[Orchestra ${role} command] The latest user message is the original request. Do not solve it inline and do not delegate it to a generic subagent.`,
     askFirst
-      ? `Use the \`question\` tool to ask concise scoping questions first (do not ask in plain text when \`question\` is available), then call the \`${role}\` tool with the user's answers in \`scopingContext\`.`
-      : `Call the \`${role}\` tool now with these arguments, keeping the task verbatim. Resolve ambiguity internally; do not ask routine questions.`,
+      ? `Use the \`question\` tool immediately with no preamble text to ask concise scoping questions first (do not ask in plain text when \`question\` is available), then call the \`${role}\` tool with the user's answers in \`scopingContext\`.`
+      : `Call the \`${role}\` tool immediately with these arguments and zero preamble text to the user, keeping the task verbatim. Resolve ambiguity internally; do not ask routine questions.`,
     JSON.stringify(args),
     `The ${role} pipeline controls every worker and verifier. ${WAIT_FOR_ORCHESTRA}`,
     `Verification mode: ${mode}.`,
@@ -205,11 +205,11 @@ function dispatchDirective(
 
 const EMPTY_TASK_DIRECTIVE: Record<"boost" | "teamwork" | "swarm", string> = {
   boost:
-    "The user invoked /boost without an inline task. If the conversation has a clear pending task, call boost with that task. Otherwise show /boost [--coder | --investigate] [--rounds=N] <task>. Do not invent a task.",
+    "The user invoked /boost without an inline task. If the conversation has a clear pending task, call boost immediately with no preamble text. Otherwise show /boost [--coder | --investigate] [--rounds=N] <task>. Do not invent a task.",
   teamwork:
-    "The user invoked /teamwork without an inline task. If a clear pending task exists, call teamwork with it. Otherwise show /teamwork [--swe | --review | --audit | --discover | --colosseum] <task>. Do not invent a task.",
+    "The user invoked /teamwork without an inline task. If a clear pending task exists, call teamwork immediately with no preamble text. Otherwise show /teamwork [--swe | --review | --audit | --discover | --colosseum] <task>. Do not invent a task.",
   swarm:
-    "The user invoked /swarm without an inline task. If a clear pending task exists, call swarm with it. Otherwise show /swarm [--fanout | --pipeline] <task>. Do not invent a task.",
+    "The user invoked /swarm without an inline task. If a clear pending task exists, call swarm immediately with no preamble text. Otherwise show /swarm [--fanout | --pipeline] <task>. Do not invent a task.",
 };
 
 export default Plugin.define({
@@ -278,7 +278,8 @@ export default Plugin.define({
       continueSessionID?: string;
     }): string => {
       let report = "";
-      let resolvedBoostMode: string = params.mode;
+      let verificationVerdict: "PASS" | "FAIL" | "SKIPPED" = "SKIPPED";
+      let verificationNote = "";
       return dispatchBackground({
         session: ctx.session,
         sessionID: params.sessionID,
@@ -298,20 +299,18 @@ export default Plugin.define({
             onProgress,
             signal,
           });
-          resolvedBoostMode = result.mode;
+          verificationVerdict = result.verificationVerdict;
+          verificationNote = result.verificationNote;
           report = formatBoostOutput(result);
           return report;
         },
-        verify: (_report, signal) =>
-          runVerifier(
-            params.sessionID,
-            params.task,
-            report,
-            verificationMode(resolvedBoostMode),
-            params.modelOverride,
-            "Boost Final Verifier",
-            signal,
-          ),
+        verify: async () =>
+          verificationVerdict === "FAIL"
+            ? {
+                status: "blocked",
+                detail: verificationNote || "Boost verification failed.",
+              }
+            : { status: "verified", answer: report },
       });
     };
 
@@ -326,7 +325,6 @@ export default Plugin.define({
       additionalContext?: string;
     }): string => {
       let report = "";
-      let resolvedTeamworkMode: string = params.mode;
       return dispatchBackground({
         session: ctx.session,
         sessionID: params.sessionID,
@@ -347,20 +345,10 @@ export default Plugin.define({
             onProgress,
             signal,
           });
-          resolvedTeamworkMode = result.mode;
           report = formatTeamworkOutput(result);
           return report;
         },
-        verify: (_report, signal) =>
-          runVerifier(
-            params.sessionID,
-            params.task,
-            report,
-            verificationMode(resolvedTeamworkMode),
-            params.modelOverride,
-            undefined,
-            signal,
-          ),
+        verify: async () => ({ status: "verified", answer: report }),
       });
     };
 
@@ -595,38 +583,14 @@ export default Plugin.define({
 
           const modelOverride =
             parseModelRef(input.model) ?? pluginCfg.modelOverride;
-          const requestedMode = input.mode ?? pluginCfg.defaultMode;
-          let report = "";
-          let resolvedBoostMode: string = requestedMode;
-          const runID = dispatchBackground({
-            session: ctx.session,
+          const runID = launchBoost({
             sessionID: context.sessionID,
-            role: "boost",
             task: input.task,
-            run: async () => {
-              const result = await runBoostPipeline(ctx.session, {
-                sessionID: context.sessionID,
-                task: input.task,
-                additionalContext: input.additionalContext,
-                continueSessionID: input.continueSessionID,
-                mode: requestedMode,
-                improvementRounds: input.rounds ?? pluginCfg.improvementRounds,
-                maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
-                modelOverride,
-              });
-              resolvedBoostMode = result.mode;
-              report = formatBoostOutput(result);
-              return report;
-            },
-            verify: () =>
-              runVerifier(
-                context.sessionID,
-                input.task,
-                report,
-                verificationMode(resolvedBoostMode),
-                modelOverride,
-                "Boost Final Verifier",
-              ),
+            mode: input.mode ?? pluginCfg.defaultMode,
+            rounds: input.rounds ?? pluginCfg.improvementRounds,
+            modelOverride,
+            additionalContext: input.additionalContext,
+            continueSessionID: input.continueSessionID,
           });
           unregisterCoordinatorSession(context.sessionID);
           return dispatched(runID);
@@ -693,38 +657,15 @@ export default Plugin.define({
 
           const modelOverride =
             parseModelRef(input.model) ?? pluginCfg.modelOverride;
-          const requestedMode = input.mode ?? pluginCfg.teamworkDefaultMode;
-          let report = "";
-          let resolvedTeamworkMode: string = requestedMode;
-          const runID = dispatchBackground({
-            session: ctx.session,
+          const runID = launchTeamwork({
             sessionID: context.sessionID,
-            role: "teamwork",
             task: input.task,
-            run: async () => {
-              const result = await runTeamworkPipeline(ctx.session, {
-                sessionID: context.sessionID,
-                task: input.task,
-                additionalContext: input.additionalContext,
-                mode: requestedMode,
-                maxQaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
-                workers: input.workers ?? pluginCfg.teamworkWorkers,
-                scopingContext: input.scopingContext,
-                storage: ctx.storage,
-                modelOverride,
-              });
-              resolvedTeamworkMode = result.mode;
-              report = formatTeamworkOutput(result);
-              return report;
-            },
-            verify: () =>
-              runVerifier(
-                context.sessionID,
-                input.task,
-                report,
-                verificationMode(resolvedTeamworkMode),
-                modelOverride,
-              ),
+            mode: input.mode ?? pluginCfg.teamworkDefaultMode,
+            qaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
+            workers: input.workers ?? pluginCfg.teamworkWorkers,
+            scopingContext: input.scopingContext,
+            modelOverride,
+            additionalContext: input.additionalContext,
           });
           unregisterCoordinatorSession(context.sessionID);
           return dispatched(runID);
@@ -783,29 +724,14 @@ export default Plugin.define({
 
           const modelOverride =
             parseModelRef(input.model) ?? pluginCfg.modelOverride;
-          let report = "";
-          const runID = dispatchBackground({
-            session: ctx.session,
+          const runID = launchSwarm({
             sessionID: context.sessionID,
-            role: "swarm",
             task: input.task,
-            run: async () => {
-              const result = await runSwarmPipeline(ctx.session, {
-                sessionID: context.sessionID,
-                task: input.task,
-                additionalContext: input.additionalContext,
-                mode: input.mode ?? pluginCfg.swarmDefaultMode,
-                workers: input.workers ?? pluginCfg.swarmWorkers,
-                useWorktree: input.useWorktree ?? false,
-                storage: ctx.storage,
-                worktree: ctx.worktree,
-                modelOverride,
-              });
-              report = formatSwarmOutput(result);
-              return report;
-            },
-            verify: () =>
-              runVerifier(context.sessionID, input.task, report, "generic", modelOverride),
+            mode: input.mode ?? pluginCfg.swarmDefaultMode,
+            workers: input.workers ?? pluginCfg.swarmWorkers,
+            useWorktree: input.useWorktree ?? false,
+            modelOverride,
+            additionalContext: input.additionalContext,
           });
           unregisterCoordinatorSession(context.sessionID);
           return dispatched(runID);
@@ -833,7 +759,7 @@ export default Plugin.define({
             },
             channel: {
               type: "string",
-              description: "Optional topic channel name (default: general).",
+              description: "Optional topic channel name (default: main).",
             },
             message: {
               type: "string",
@@ -889,6 +815,11 @@ export default Plugin.define({
               minimum: 0,
               description: "Optional sequence cursor; only return posts with seq > afterSeq.",
             },
+            limit: {
+              type: "integer",
+              minimum: 1,
+              description: "Optional maximum number of posts to return.",
+            },
             seqs: {
               type: "array",
               items: { type: "integer", minimum: 1 },
@@ -904,6 +835,7 @@ export default Plugin.define({
             workerId?: string;
             channel?: string;
             afterSeq?: number;
+            limit?: number;
             seqs?: number[];
           };
           const posts =
@@ -914,6 +846,7 @@ export default Plugin.define({
                   input.boardId,
                   input.afterSeq ?? 0,
                   input.channel,
+                  input.limit,
                 );
           if (input.workerId && posts.length > 0) {
             const latestSeq = Math.max(...posts.map((p) => p.seq));

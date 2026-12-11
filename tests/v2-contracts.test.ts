@@ -414,7 +414,7 @@ describe("V2 Contracts", () => {
       expect(synthetics[0].text).toContain("Dispatched boost-");
       const finalMsg = synthetics.find((s) => s.resume === true);
       expect(finalMsg?.text).toContain("Verified answer:");
-      expect(finalMsg?.text).toContain("Root cause is stale cache.");
+      expect(finalMsg?.text).toContain("L0 investigation findings");
     } finally {
       await cleanup?.();
     }
@@ -562,12 +562,12 @@ describe("V2 Contracts", () => {
     expect(recordExplorationCall("exp-1")?.exceeded).toBe(true);
 
     registerMaxGeneratorInvocations("gen-1", 2);
-    const evt1 = { sessionID: "gen-1", system: [] as Array<{ type: string; text?: string }>, tools: { read_file: {} } };
+    const evt1 = { sessionID: "gen-1", system: [] as Array<{ type: string; text?: string }>, tools: { read_file: {}, write_file: {} } };
     await applyContextHook(evt1);
-    expect(Object.keys(evt1.tools)).toEqual(["read_file"]);
-    const evt2 = { sessionID: "gen-1", system: [] as Array<{ type: string; text?: string }>, tools: { read_file: {} } };
+    expect(Object.keys(evt1.tools)).toEqual(["read_file", "write_file"]);
+    const evt2 = { sessionID: "gen-1", system: [] as Array<{ type: string; text?: string }>, tools: { read_file: {}, write_file: {} } };
     await applyContextHook(evt2);
-    expect(Object.keys(evt2.tools)).toEqual([]);
+    expect(Object.keys(evt2.tools)).toEqual(["read_file"]);
     expect(evt2.system[0]?.text).toContain("Max-Turns Guard");
   });
 });

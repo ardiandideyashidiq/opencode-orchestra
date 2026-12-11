@@ -108,7 +108,7 @@ describe("dispatch", () => {
     await verificationStarted.promise;
     const event = { sessionID: "s", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, shell: {}, subagent: {} } };
     await applyContextHook(event);
-    expect(event.tools).toEqual({});
+    expect(event.tools).toEqual({ read: {} });
     expect(event.system[0].text).toContain("End this turn silently");
 
     verified.resolve({ status: "verified", answer: "Drain fixed." });
@@ -117,11 +117,11 @@ describe("dispatch", () => {
     expect(text).not.toContain("worker report");
     expect(text).toContain("Do not mention worker names");
     const finalTurn = {
-      sessionID: "s", system: [], tools: { shell: {} },
+      sessionID: "s", system: [], tools: { read: {}, shell: {} },
       messages: [{ role: "user", metadata: { [ORCHESTRA_COMPLETION]: id } }],
     };
     await applyContextHook(finalTurn);
-    expect(finalTurn.tools).toEqual({});
+    expect(finalTurn.tools).toEqual({ read: {} });
     const resumed = { sessionID: "s", system: [], tools: { read: {} } };
     await applyContextHook(resumed);
     expect(resumed.tools).toEqual({ read: {} });
@@ -145,10 +145,10 @@ describe("dispatch", () => {
 
   test("coordinator directive drives the head dispatch", async () => {
     registerCoordinatorSession("s3", "boost", { directive: "Call boost now." });
-    const event = { sessionID: "s3", system: [] as Array<{ type: string; text?: string }>, tools: { boost: {}, shell: {}, subagent: {} } };
+    const event = { sessionID: "s3", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, boost: {}, shell: {}, subagent: {} } };
     await applyContextHook(event);
     expect(event.system[0].text).toContain("Call boost now");
-    expect(event.tools).toEqual({ boost: {} });
+    expect(event.tools).toEqual({ read: {}, boost: {} });
     resetSessionRegistry();
   });
 
@@ -160,9 +160,9 @@ describe("dispatch", () => {
     const event = {
       sessionID: "s-tw",
       system: [] as Array<{ type: string; text?: string }>,
-      tools: { teamwork: {}, question: {}, shell: {}, subagent: {} },
+      tools: { read: {}, teamwork: {}, question: {}, shell: {}, subagent: {} },
     };
     await applyContextHook(event);
-    expect(event.tools).toEqual({ teamwork: {}, question: {} });
+    expect(event.tools).toEqual({ read: {}, teamwork: {}, question: {} });
   });
 });
