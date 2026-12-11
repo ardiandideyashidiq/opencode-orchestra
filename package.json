@@ -1,6 +1,6 @@
 {
   "name": "opencode-orchestra",
-  "version": "2.5.0",
+  "version": "2.5.1",
   "description": "Model-agnostic multi-agent orchestration (/boost, /teamwork, /swarm) plugin for OpenCode V2.",
   "type": "module",
   "files": [

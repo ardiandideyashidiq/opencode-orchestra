@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-11
+
+### Fixed
+- **Preserve read-only native tools in `applyContextHook`**: strip only mutating, shell, and delegation tools during `ORCHESTRA_COMPLETION`, `pendingRuns`, `generatorInvocations` guard, and `coordinatorMeta.directive` instead of clearing `event.tools` to `{}`.
+- **Remove redundant double verification** on `/boost` and `/teamwork` (`launchBoost` / `launchTeamwork`), and tighten `dispatchDirective` / `EMPTY_TASK_DIRECTIVE` to prohibit pre-delegation preamble text.
+- **Wire `runRegistry` (`signal`, `onProgress`)** into `boost`, `teamwork`, and `swarm` tool handlers so `orchestra_status` and `orchestra_cancel` work for tool-triggered runs.
+- **Swarm board schema & channel consistency**: add `limit` parameter to `swarm_board_read` and align `swarm_board_post` default channel description to `"main"`.
+
 ## [2.5.0] - 2026-12-11
 
 ### Added
