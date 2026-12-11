@@ -119,20 +119,19 @@ describe("V2 Contracts", () => {
     expect(isReadOnlyBlockedTool("read_file")).toBe(false);
   });
 
-  test("completionMessage omits untrusted_worker_report on blocked and surfaces verifiedAnswer on verified", () => {
-    const blocked = completionMessage("boost", "boost-1", "task", "secret report", {
+  test("completionMessage omits worker report on blocked and surfaces verified answer on verified", () => {
+    const blocked = completionMessage("boost", "boost-1", "task", {
       status: "blocked",
       detail: "missing credentials",
     });
     expect(blocked).not.toContain("<untrusted_worker_report>");
     expect(blocked).toContain("missing credentials");
 
-    const verified = completionMessage("boost", "boost-2", "task", "raw", {
+    const verified = completionMessage("boost", "boost-2", "task", {
       status: "verified",
-      detail: "",
-      verifiedAnswer: "42 is the verified answer.",
+      answer: "42 is the verified answer.",
     });
-    expect(verified).toContain("<verified_answer>");
+    expect(verified).toContain("Verified answer:");
     expect(verified).toContain("42 is the verified answer.");
   });
 
@@ -414,7 +413,7 @@ describe("V2 Contracts", () => {
       expect(synthetics[0].resume).toBe(false);
       expect(synthetics[0].text).toContain("Dispatched boost-");
       const finalMsg = synthetics.find((s) => s.resume === true);
-      expect(finalMsg?.text).toContain("<verified_answer>");
+      expect(finalMsg?.text).toContain("Verified answer:");
       expect(finalMsg?.text).toContain("Root cause is stale cache.");
     } finally {
       await cleanup?.();

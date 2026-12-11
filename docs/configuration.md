@@ -102,3 +102,11 @@ Semua tool berikut terdaftar di `src/index.ts` (dengan `additionalProperties: fa
 - **`swarm_wait_check`**: `{ boardId, workerId, lastSeenSeq? }`
 
 > **Catatan Transparansi V1:** Meskipun `src/board.ts` sudah mendukung `channel`, skema tool `swarm_board_post` dan `swarm_board_read` di `src/index.ts` saat ini **belum** menyertakan `channel` maupun `workerId` (dengan `additionalProperties: false`). Sinkronisasi skema ini masuk prioritas P0 di [Blueprint Redesign V2](v2-redesign.md).
+
+## 4. Alur Dispatch dan Verifikasi
+
+1. Slash command menampilkan pesan pengguna apa adanya. Direktif orchestrator masuk ke context model, bukan ke percakapan.
+2. Satu pipeline mengendalikan seluruh worker dan verifier. Sesi utama tidak menyelesaikan tugas sendiri dan menunggu hasil tanpa mengirim laporan progres.
+3. Setelah pipeline selesai, verifier subagent independen memeriksa klaim terhadap workspace. Untuk kerja coding ia menjalankan build atau test yang relevan.
+4. Hanya jawaban `STATUS: PASS` yang diteruskan sebagai hasil. Jika verifikasi terblokir atau tidak konklusif, sesi utama menyampaikan kendala yang perlu ditangani.
+5. Laporan worker dan percakapan internal tidak diceritakan ulang kepada pengguna.

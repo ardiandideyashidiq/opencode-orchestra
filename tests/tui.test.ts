@@ -14,6 +14,8 @@ test("Boost sidebar scopes workers and distinguishes live tools from waiting", a
     elsewhere: { id: "elsewhere", parentID: "other", title: "Boost DeepCoder Fix #3" },
   };
   let claim!: SlotClaim<"sidebar.content">;
+  let clearHistory!: () => Promise<void>;
+  const history = { clearedAt: {} as Record<string, number> };
   await sidebar.setup({
     theme: {
       text: { base: "#ffffff", muted: "#999999", feedback: { success: { base: "#00ff00" } } },
@@ -40,7 +42,14 @@ test("Boost sidebar scopes workers and distinguishes live tools from waiting", a
         },
       },
     },
-    ui: { slot: (value: typeof claim) => { claim = value; return () => {}; } },
+    storage: { store: () => [history, async (update: (draft: typeof history) => void) => update(history)] },
+    keymap: { layer: (layer: () => { commands: Array<{ run: typeof clearHistory }> }) => {
+      clearHistory = layer().commands[0].run;
+    } },
+    ui: {
+      slot: (value: typeof claim) => { claim = value; return () => {}; },
+      router: { current: () => ({ type: "session", sessionID: "root" }) },
+    },
   } as unknown as Plugin.Context);
 
   await using screen = await createTestRenderer({ width: 30, height: 12 });
@@ -62,4 +71,13 @@ test("Boost sidebar scopes workers and distinguishes live tools from waiting", a
   expect(running?.fg.buffer).not.toEqual(waiting?.fg.buffer);
   expect(spans.find((span) => span.text.includes("Boost"))?.bg.buffer)
     .not.toEqual(spans.find((span) => span.text.includes("Completed"))?.bg.buffer);
+
+  await clearHistory();
+  expect(history.clearedAt.root).toBeGreaterThan(1);
+  expect(history.clearedAt.other).toBeUndefined();
+  await using cleared = await createTestRenderer({ width: 30, height: 12 });
+  await render(() => claim.render({ sessionID: "root" }), cleared.renderer);
+  await cleared.flush();
+  expect(cleared.captureCharFrame()).not.toContain("Completed");
+  expect(cleared.captureCharFrame()).toContain("Running: shell");
 });

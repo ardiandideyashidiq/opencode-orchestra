@@ -73,6 +73,25 @@ const idleInFlight = new Set<string>();
 const workerTurnLimits = new Map<string, { count: number; maxTurns: number }>();
 const explorationBudgets = new Map<string, { count: number; maxCalls: number }>();
 const generatorInvocations = new Map<string, { count: number; maxInvocations: number }>();
+const pendingRuns = new Map<string, Set<string>>();
+
+export const WAIT_FOR_ORCHESTRA =
+  "Wait for Orchestra's completion turn. Do not solve, investigate, edit, test, dispatch more agents, or give a preliminary answer. End this turn silently. Keep worker handoffs and verification internal.";
+export const ORCHESTRA_COMPLETION = "opencode.orchestra.completion";
+
+export function hasPendingRun(sessionID: string): boolean {
+  return pendingRuns.has(sessionID);
+}
+
+export function holdCoordinator(sessionID: string, runID: string): () => void {
+  const runs = pendingRuns.get(sessionID) ?? new Set<string>();
+  pendingRuns.set(sessionID, runs);
+  runs.add(runID);
+  return () => {
+    runs.delete(runID);
+    if (!runs.size && pendingRuns.get(sessionID) === runs) pendingRuns.delete(sessionID);
+  };
+}
 
 const EXPLORATION_TOOL_PATTERN =
   /^(?:read|read_file|grep|grep_search|glob|find|find_by_name|list|list_dir|search|view_file)/i;
@@ -227,6 +246,7 @@ export function getSwarmWorkerMeta(sessionID: string): SwarmWorkerMeta | undefin
 }
 
 export function resetSessionRegistry(): void {
+  pendingRuns.clear();
   readOnlySessions.clear();
   swarmWorkerSessions.clear();
   coordinatorSessions.clear();
@@ -297,6 +317,7 @@ export function advanceSwarmWorkerOnOwnPost(
 
 export interface ContextHookEventLike {
   readonly sessionID: string;
+  readonly messages?: ReadonlyArray<{ role: string; metadata?: Record<string, unknown> }>;
   system: Array<{ type: string; text?: string }>;
   tools: Record<string, unknown>;
 }
@@ -311,6 +332,25 @@ export async function applyContextHook(
   storage?: PluginStorage,
   now = Date.now(),
 ): Promise<void> {
+  const messages = event.messages ?? [];
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role !== "user") continue;
+    if (typeof message.metadata?.[ORCHESTRA_COMPLETION] === "string") {
+      for (const name of Object.keys(event.tools)) delete event.tools[name];
+      event.system.push({
+        type: "text",
+        text: "This is the Orchestra completion turn. Give only the result or actionable blocker from the verified handoff. Do not do the task again or narrate internal work.",
+      });
+      return;
+    }
+    break;
+  }
+  if (pendingRuns.has(event.sessionID)) {
+    for (const name of Object.keys(event.tools)) delete event.tools[name];
+    event.system.push({ type: "text", text: WAIT_FOR_ORCHESTRA });
+    return;
+  }
   if (readOnlySessions.has(event.sessionID)) {
     for (const toolName of Object.keys(event.tools)) {
       if (isReadOnlyBlockedTool(toolName)) {
@@ -346,10 +386,15 @@ export async function applyContextHook(
     if (isCoordinatorExpired(coordinatorMeta, now)) {
       coordinatorSessions.delete(event.sessionID);
     } else {
+      if (coordinatorMeta.directive) {
+        for (const name of Object.keys(event.tools)) {
+          if (name !== coordinatorMeta.role) delete event.tools[name];
+        }
+      }
       coordinatorMeta.injections += 1;
       event.system.push({
         type: "text",
-        text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] You are a pipeline coordinator. Your ONLY job is to delegate to the \`${coordinatorMeta.role}\` tool. NEVER perform pre-work or edit files yourself. Once dispatched, tell the user what is running and end this turn. When a completion arrives, verify material claims before reporting.`,
+        text: coordinatorMeta.directive ?? `[Orchestrator Role Reminder (${coordinatorMeta.role})] Delegate to the \`${coordinatorMeta.role}\` tool. ${WAIT_FOR_ORCHESTRA}`,
       });
       if (coordinatorMeta.injections >= coordinatorMeta.maxInjections) {
         coordinatorSessions.delete(event.sessionID);
