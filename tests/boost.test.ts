@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   extractAssistantText,
   parseBoostArgs,
@@ -7,6 +7,11 @@ import {
   parseVerificationDecision,
 } from "../src/parser.js";
 import { runBoostPipeline, type BoostSessionClient } from "../src/pipeline.js";
+import { resetSessionRegistry } from "../src/session-registry.js";
+
+afterEach(() => {
+  resetSessionRegistry();
+});
 
 describe("parseBoostArgs", () => {
   test("parses flags and preserves task text", () => {
@@ -121,15 +126,19 @@ describe("decision parsers", () => {
 });
 
 describe("runBoostPipeline", () => {
-  test("inherits parent model (omits model on child create) and runs 3 phases", async () => {
+  test("inherits parent model on child create and runs 3 phases", async () => {
     const calls: Array<{
       title?: string;
       model?: unknown;
       prompt: string;
     }> = [];
+    const parentModel = { providerID: "neko", id: "deepseek-v4.1-flash-1017" };
     let counter = 0;
 
     const fakeClient: BoostSessionClient = {
+      async get() {
+        return { model: parentModel };
+      },
       async create(input) {
         counter++;
         calls.push({ title: input.title, model: input.model, prompt: "" });
@@ -175,7 +184,7 @@ describe("runBoostPipeline", () => {
     expect(res.verificationVerdict).toBe("PASS");
     expect(res.report).toBe("Improved verified fix");
     expect(res.childSessionIDs).toEqual(["child-1", "child-2", "child-3"]);
-    expect(calls.every((c) => c.model === undefined)).toBe(true);
+    expect(calls.map((c) => c.model)).toEqual([parentModel, parentModel, parentModel]);
     expect(calls[1].prompt).toContain("<original_task>");
     expect(calls[1].prompt).toContain("<prior_attempt>\nL0 candidate fix\n</prior_attempt>");
     expect(progressUpdates.length).toBeGreaterThanOrEqual(3);
@@ -350,8 +359,9 @@ describe("runBoostPipeline", () => {
         return {};
       },
       async wait() {
-        // Trigger abort while wait is still pending
-        setTimeout(() => controller.abort(), 10);
+        // Trigger abort on the next microtask while wait remains pending:
+        // deterministic without a wall-clock timer.
+        queueMicrotask(() => controller.abort());
         await new Promise(() => {});
       },
       async interrupt(input) {

@@ -1,7 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { parseSwarmArgs, parseSwarmSlices } from "../src/parser.js";
 import type { BoostSessionClient } from "../src/pipeline.js";
 import { runSwarmPipeline } from "../src/swarm.js";
+import { resetSessionRegistry } from "../src/session-registry.js";
+
+afterEach(() => {
+  resetSessionRegistry();
+});
 
 describe("parseSwarmArgs", () => {
   test("parses mode, workers, model, and task", () => {
@@ -51,9 +56,13 @@ describe("parseSwarmSlices", () => {
 describe("runSwarmPipeline", () => {
   test("fanout mode runs parallel workers + blackboard + synthesizer and inherits model", async () => {
     const models: unknown[] = [];
+    const parentModel = { providerID: "neko", id: "deepseek-v4.1-flash-1017" };
     let counter = 0;
 
     const fakeClient: BoostSessionClient = {
+      async get() {
+        return { model: parentModel };
+      },
       async create(input) {
         counter++;
         models.push(input.model);
@@ -90,7 +99,7 @@ describe("runSwarmPipeline", () => {
     expect(res.report).toBe("Consolidated Swarm Synthesis");
     expect(res.blackboard).toContain("3/3 succeeded");
     expect(res.childSessionIDs).toHaveLength(4);
-    expect(models.every((m) => m === undefined)).toBe(true);
+    expect(models).toEqual([parentModel, parentModel, parentModel, parentModel]);
   });
 
   test("pipeline mode runs Stage 1 workers -> Stage 2 critique -> Stage 3 synthesizer", async () => {
@@ -254,10 +263,11 @@ describe("runSwarmPipeline", () => {
     const store = new Map<string, unknown>();
     const fakeStorage = {
       async get(key: string) {
-        return store.get(key);
+        const value = store.get(key);
+        return value === undefined ? undefined : structuredClone(value);
       },
       async set(key: string, value: unknown) {
-        store.set(key, value);
+        store.set(key, structuredClone(value));
       },
       async remove(key: string) {
         store.delete(key);

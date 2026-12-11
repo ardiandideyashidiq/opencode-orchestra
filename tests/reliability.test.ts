@@ -7,6 +7,7 @@ import {
   registerCoordinatorSession,
   registerReadOnlySession,
   isReadOnlySession,
+  resetSessionRegistry,
 } from "../src/session-registry.js";
 import { runSwarmPipeline } from "../src/swarm.js";
 import { runTeamworkPipeline } from "../src/teamwork.js";
@@ -14,17 +15,25 @@ import { runTeamworkPipeline } from "../src/teamwork.js";
 function createMemoryStorage(): PluginStorage {
   const map = new Map<string, unknown>();
   return {
+    // Clone on the way in and out so tests cannot pass by mutating a
+    // returned reference without an explicit set() — matching a real
+    // serializing storage host.
     async get(key) {
-      return map.get(key);
+      const value = map.get(key);
+      return value === undefined ? undefined : structuredClone(value);
     },
     async set(key, value) {
-      map.set(key, value);
+      map.set(key, structuredClone(value));
     },
     async remove(key) {
       map.delete(key);
     },
   };
 }
+
+afterEach(() => {
+  resetSessionRegistry();
+});
 
 describe("Shared Board Contract (src/board.ts)", () => {
   test("assigns monotonic seq numbers and filters readBoard strictly by afterSeq", async () => {
@@ -316,7 +325,9 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
               commands.set(def.name, def);
             },
           });
-          return { dispose: async () => {} };
+          // Faithful dispose: a real host stops routing to unregistered
+          // commands/tools after cleanup.
+          return { dispose: async () => { commands.clear(); } };
         },
         async reload() {
           commandReloaded = true;
@@ -329,7 +340,7 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
               tools.set(def.name, def);
             },
           });
-          return { dispose: async () => {} };
+          return { dispose: async () => { tools.clear(); } };
         },
         async reload() {
           toolReloaded = true;
@@ -417,30 +428,36 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       {},
     );
     expect(readDelta.content).toBe("(no new posts on board)");
-    } finally {
-      await cleanup?.();
-    }
 
-    // Empty-task command usage prompts
+    // Empty-task command usage prompts (asserted BEFORE cleanup, while the
+    // commands are still registered; a distinct session avoids the
+    // pending-run guard for the teamwork run dispatched above on "s1").
     const prevCount = prompted.length;
     await commands.get("boost")!.execute({
-      sessionID: "s1",
+      sessionID: "empty-1",
       prompt: { text: "   " },
       delivery: "steer",
     });
     await commands.get("teamwork")!.execute({
-      sessionID: "s1",
+      sessionID: "empty-1",
       prompt: { text: "" },
       delivery: "steer",
     });
     await commands.get("swarm")!.execute({
-      sessionID: "s1",
+      sessionID: "empty-1",
       prompt: { text: "" },
       delivery: "steer",
     });
     expect(prompted[prevCount].text).toBe("   ");
     expect(prompted[prevCount + 1].text).toBe("/teamwork");
     expect(prompted[prevCount + 2].text).toBe("/swarm");
+    } finally {
+      await cleanup?.();
+    }
+
+    // Cleanup must actually unregister commands/tools on the host.
+    expect(commands.size).toBe(0);
+    expect(tools.size).toBe(0);
   });
 
   test("runIsolatedWorker suppresses unhandled rejection when wait() rejects after abort", async () => {
@@ -477,6 +494,9 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
           // Simulate session wait rejecting asynchronously after interrupt
           queueMicrotask(() => rejectWait(new Error("session interrupted")));
         },
+        async generate() {
+          return { text: "" };
+        },
       };
 
       const runPromise = runIsolatedWorker(
@@ -492,9 +512,10 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
       controller.abort();
 
       await expect(runPromise).rejects.toThrow("Abort Test Worker aborted.");
-      // Flush microtasks so any unhandled rejection would surface
-      await Promise.resolve();
-      await Promise.resolve();
+      // Drain one macrotask turn so the runtime has had its chance to
+      // surface any unhandled rejection (not a sleep-for-behavior: the
+      // behavior under test has already settled above).
+      await new Promise((r) => setTimeout(r, 0));
       expect(unhandled).toHaveLength(0);
     } finally {
       process.off("unhandledRejection", onUnhandled);

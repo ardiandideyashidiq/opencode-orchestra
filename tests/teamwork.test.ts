@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   heuristicClassifyTeamwork,
   parseTeamworkArgs,
@@ -6,6 +6,11 @@ import {
 } from "../src/parser.js";
 import type { BoostSessionClient } from "../src/pipeline.js";
 import { runTeamworkPipeline } from "../src/teamwork.js";
+import { resetSessionRegistry } from "../src/session-registry.js";
+
+afterEach(() => {
+  resetSessionRegistry();
+});
 
 describe("parseTeamworkArgs", () => {
   test("parses mode, qa-rounds, workers, model, and task", () => {
@@ -228,10 +233,11 @@ describe("runTeamworkPipeline", () => {
     const store = new Map<string, unknown>();
     const fakeStorage = {
       async get(key: string) {
-        return store.get(key);
+        const value = store.get(key);
+        return value === undefined ? undefined : structuredClone(value);
       },
       async set(key: string, value: unknown) {
-        store.set(key, value);
+        store.set(key, structuredClone(value));
       },
       async remove(key: string) {
         store.delete(key);
@@ -333,10 +339,11 @@ describe("runTeamworkPipeline", () => {
     const store = new Map<string, unknown>();
     const fakeStorage = {
       async get(key: string) {
-        return store.get(key);
+        const value = store.get(key);
+        return value === undefined ? undefined : structuredClone(value);
       },
       async set(key: string, value: unknown) {
-        store.set(key, value);
+        store.set(key, structuredClone(value));
       },
       async remove(key: string) {
         store.delete(key);
@@ -458,6 +465,14 @@ describe("runTeamworkPipeline", () => {
       const failOnIndex = mode === "swe" ? 2 : 1;
       const slowIndex = failOnIndex + 1;
 
+      // Deterministic synchronization (no wall-clock sleep): the slow
+      // sibling's wait blocks on a gate the test releases explicitly, after
+      // first proving the pipeline has NOT settled without it.
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => { releaseSlow = resolve; });
+      let signalSlowWaiting!: () => void;
+      const slowWaiting = new Promise<void>((resolve) => { signalSlowWaiting = resolve; });
+
       const fakeClient: BoostSessionClient = {
         async create() {
           counter++;
@@ -471,20 +486,36 @@ describe("runTeamworkPipeline", () => {
             throw new Error(`${mode} primary failed`);
           }
           if (input.sessionID === `${mode}-s-${slowIndex}`) {
-            await new Promise((r) => setTimeout(r, 15));
+            signalSlowWaiting();
+            await slowGate;
             siblingSettled = true;
           }
         },
         async context() {
           return [{ type: "assistant", content: [{ type: "text", text: "OK" }] }];
         },
+        async generate() {
+          return { text: mode };
+        },
       };
 
-      const result = await runTeamworkPipeline(fakeClient, {
+      const pipelinePromise = runTeamworkPipeline(fakeClient, {
         sessionID: `parent-${mode}-settle`,
         task: `Run ${mode}`,
         mode,
       });
+      await slowWaiting;
+
+      // The failing sibling has already thrown, but the pipeline must still
+      // be waiting for the slow sibling (settle semantics).
+      const settledEarly = await Promise.race([
+        pipelinePromise.then(() => true, () => true),
+        Promise.resolve(false),
+      ]);
+      expect(settledEarly).toBe(false);
+
+      releaseSlow();
+      const result = await pipelinePromise;
       // Single paired-worker failure no longer discards the surviving
       // sibling report: discover/audit synthesize from what remains, and
       // the SWE gate reports FAIL instead of throwing.
@@ -494,4 +525,5 @@ describe("runTeamworkPipeline", () => {
       expect(siblingSettled).toBe(true);
     }
   });
+
 });

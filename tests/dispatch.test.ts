@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { dispatchBackground, completionMessage } from "../src/dispatch.js";
-import { applyContextHook, ORCHESTRA_COMPLETION, registerCoordinatorSession, resetSessionRegistry } from "../src/session-registry.js";
+import { applyContextHook, hasPendingRun, ORCHESTRA_COMPLETION, registerCoordinatorSession, resetSessionRegistry } from "../src/session-registry.js";
 import { buildEvidenceVerificationPrompt, parseVerificationOutput, verifyReportAutomatically } from "../src/verify.js";
 
 describe("verification output", () => {
@@ -106,7 +106,7 @@ describe("dispatch", () => {
     });
     expect(id).toStartWith("boost-");
     await verificationStarted.promise;
-    const event = { sessionID: "s", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, shell: {}, subagent: {} } };
+    const event = { sessionID: "s", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, shell: {}, subagent: {} } as Record<string, unknown> };
     await applyContextHook(event);
     expect(event.tools).toEqual({ read: {} });
     expect(event.system[0].text).toContain("End this turn silently");
@@ -117,12 +117,12 @@ describe("dispatch", () => {
     expect(text).not.toContain("worker report");
     expect(text).toContain("Do not mention worker names");
     const finalTurn = {
-      sessionID: "s", system: [], tools: { read: {}, shell: {} },
+      sessionID: "s", system: [], tools: { read: {}, shell: {} } as Record<string, unknown>,
       messages: [{ role: "user", metadata: { [ORCHESTRA_COMPLETION]: id } }],
     };
     await applyContextHook(finalTurn);
     expect(finalTurn.tools).toEqual({ read: {} });
-    const resumed = { sessionID: "s", system: [], tools: { read: {} } };
+    const resumed = { sessionID: "s", system: [], tools: { read: {} } as Record<string, unknown> };
     await applyContextHook(resumed);
     expect(resumed.tools).toEqual({ read: {} });
   });
@@ -135,6 +135,9 @@ describe("dispatch", () => {
       verify: async () => ({ status: "verified", answer: "done" }),
     });
     expect(id).toStartWith("swarm-");
+    // Returning immediately must still have registered the pending run
+    // (that's what holds the coordinator until completion/cancel).
+    expect(hasPendingRun("pending-swarm")).toBe(true);
   });
 
   test("blocked verification reports the blocker, never a verified answer", () => {
@@ -145,7 +148,7 @@ describe("dispatch", () => {
 
   test("coordinator directive drives the head dispatch", async () => {
     registerCoordinatorSession("s3", "boost", { directive: "Call boost now." });
-    const event = { sessionID: "s3", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, boost: {}, shell: {}, subagent: {} } };
+    const event = { sessionID: "s3", system: [] as Array<{ type: string; text?: string }>, tools: { read: {}, boost: {}, shell: {}, subagent: {} } as Record<string, unknown> };
     await applyContextHook(event);
     expect(event.system[0].text).toContain("Call boost now");
     expect(event.tools).toEqual({ read: {}, boost: {} });
@@ -160,7 +163,7 @@ describe("dispatch", () => {
     const event = {
       sessionID: "s-tw",
       system: [] as Array<{ type: string; text?: string }>,
-      tools: { read: {}, teamwork: {}, question: {}, shell: {}, subagent: {} },
+      tools: { read: {}, teamwork: {}, question: {}, shell: {}, subagent: {} } as Record<string, unknown>,
     };
     await applyContextHook(event);
     expect(event.tools).toEqual({ read: {}, teamwork: {}, question: {} });

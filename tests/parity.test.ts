@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   checkPeerWait,
   getBoardHead,
@@ -24,6 +24,7 @@ import {
   registerCoordinatorSession,
   registerReadOnlySession,
   registerSwarmWorkerSession,
+  resetSessionRegistry,
   unregisterCoordinatorSession,
   unregisterReadOnlySession,
   unregisterSwarmWorkerSession,
@@ -34,16 +35,21 @@ function createMemoryStorage(): PluginStorage {
   const map = new Map<string, unknown>();
   return {
     async get(key) {
-      return map.get(key);
+      const value = map.get(key);
+      return value === undefined ? undefined : structuredClone(value);
     },
     async set(key, value) {
-      map.set(key, value);
+      map.set(key, structuredClone(value));
     },
     async remove(key) {
       map.delete(key);
     },
   };
 }
+
+afterEach(() => {
+  resetSessionRegistry();
+});
 
 describe("Conversation Context & Parity Helpers (src/context.ts)", () => {
   test("extractConversationContext captures prior turns and omits current trailing user trigger", async () => {
@@ -642,6 +648,9 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
         }
         return [{ type: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nComplete." }] }];
       },
+      async generate() {
+        return { text: "" };
+      },
     };
 
     const res = await runBoostPipeline(fakeClient, {
@@ -731,6 +740,9 @@ describe("Runtime Hooks: Read-Only Enforcement & Swarm Park-Guard (src/session-r
             ],
           },
         ];
+      },
+      async generate() {
+        return { text: "" };
       },
     };
 

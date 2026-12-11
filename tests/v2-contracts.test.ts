@@ -20,6 +20,7 @@ import {
   applyContextHook,
   applyIdleParkGuardHook,
   isReadOnlyBlockedTool,
+  isReadOnlySession,
   recordExplorationCall,
   recordWorkerTurn,
   registerExplorationBudget,
@@ -35,10 +36,11 @@ function createMemoryStorage(): PluginStorage {
   const map = new Map<string, unknown>();
   return {
     async get(key) {
-      return map.get(key);
+      const value = map.get(key);
+      return value === undefined ? undefined : structuredClone(value);
     },
     async set(key, value) {
-      map.set(key, value);
+      map.set(key, structuredClone(value));
     },
     async remove(key) {
       map.delete(key);
@@ -162,7 +164,7 @@ describe("V2 Contracts", () => {
         });
         return "unreachable";
       },
-      verify: async () => ({ status: "verified", detail: "" }),
+      verify: async () => ({ status: "verified", answer: "done" }),
     });
 
     await runStarted.promise;
@@ -292,12 +294,14 @@ describe("V2 Contracts", () => {
 
   test("verifyReportAutomatically enforces read-only on non-coder modes and supports multi-round recheck + abort", async () => {
     let toolsSeenInInvestigate: Record<string, unknown> = {};
+    let sawReadOnlyDuringPrompt = false;
     let round = 0;
     const fakeClient: any = {
       async create() {
         return { id: `v-${++round}` };
       },
       async prompt({ sessionID }: { sessionID: string }) {
+        sawReadOnlyDuringPrompt = isReadOnlySession(sessionID);
         const evt = {
           sessionID,
           system: [],
@@ -330,6 +334,9 @@ describe("V2 Contracts", () => {
     expect(res.answer).toBe("Verified on round 2");
     expect(res.verifierSessionIDs).toEqual(["v-1", "v-2"]);
     expect(Object.keys(toolsSeenInInvestigate)).toEqual(["read_file"]);
+    expect(sawReadOnlyDuringPrompt).toBe(true);
+    // Registration must not leak after verification finishes.
+    expect(isReadOnlySession("v-2")).toBe(false);
 
     // AbortSignal stops verification before creating a child session
     const controller = new AbortController();
@@ -345,7 +352,7 @@ describe("V2 Contracts", () => {
     ).rejects.toThrow(/aborted/i);
   });
 
-  test("direct /boost slash command runs end-to-end and delivers <verified_answer> via synthetic", async () => {
+  test("direct /boost slash command runs end-to-end and delivers Verified answer via synthetic", async () => {
     const storage = createMemoryStorage();
     const commands = new Map<string, { execute: (input: any) => Promise<void> }>();
     const synthetics: Array<{ sessionID: string; text: string; resume: boolean }> = [];
@@ -391,7 +398,7 @@ describe("V2 Contracts", () => {
               commands.set(def.name, def);
             },
           });
-          return { dispose: async () => {} };
+          return { dispose: async () => { commands.clear(); } };
         },
       },
       tool: {
@@ -455,7 +462,7 @@ describe("V2 Contracts", () => {
       session: {
         async hook(name: string, fn: (event: any) => Promise<void>) {
           hooks.set(name, fn);
-          return { dispose: async () => {} };
+          return { dispose: async () => { hooks.delete(name); } };
         },
         async prompt() {},
         async synthetic() {},

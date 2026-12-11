@@ -39,10 +39,11 @@ function createMemoryStorage(): PluginStorage {
   const map = new Map<string, unknown>();
   return {
     async get(key) {
-      return map.get(key);
+      const value = map.get(key);
+      return value === undefined ? undefined : structuredClone(value);
     },
     async set(key, value) {
-      map.set(key, value);
+      map.set(key, structuredClone(value));
     },
     async remove(key) {
       map.delete(key);
@@ -452,6 +453,10 @@ function createPluginFake(opts: { hangImplementer?: boolean } = {}) {
   const titleBySession = new Map<string, string>();
   let counter = 0;
   const storage = createMemoryStorage();
+  // Deferred resolved by fake synthetic() when the teamwork completion
+  // arrives — tests await the condition itself, no polling/sleeping.
+  let resolveCompletion!: (text: string) => void;
+  const teamworkCompletion = new Promise<string>((resolve) => { resolveCompletion = resolve; });
   const session: any = {
     async get() {
       return { model: { providerID: "p", id: "m" }, projectID: "proj" };
@@ -488,6 +493,7 @@ function createPluginFake(opts: { hangImplementer?: boolean } = {}) {
     },
     async synthetic(input: { sessionID: string; text: string; resume?: boolean; metadata?: any }) {
       synthetics.push(input);
+      if (input.text.includes("[Orchestra teamwork completion:")) resolveCompletion(input.text);
       return {};
     },
   };
@@ -514,24 +520,16 @@ function createPluginFake(opts: { hangImplementer?: boolean } = {}) {
             tools.set(def.name, def);
           },
         });
-        return { dispose: async () => {} };
+        return { dispose: async () => { tools.clear(); } };
       },
     },
   };
-  return { fakeCtx, tools, synthetics, storage };
-}
-
-async function waitFor(predicate: () => boolean, maxTicks = 200): Promise<boolean> {
-  for (let i = 0; i < maxTicks; i++) {
-    if (predicate()) return true;
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  return predicate();
+  return { fakeCtx, tools, synthetics, storage, teamworkCompletion };
 }
 
 describe("C1: teamwork gate FAIL is delivered as blocked, not verified", () => {
   test("SWE gate FAIL completion says 'No verified result'", async () => {
-    const { fakeCtx, tools, synthetics } = createPluginFake();
+    const { fakeCtx, tools, teamworkCompletion } = createPluginFake();
     const cleanup = await plugin.setup(fakeCtx);
     try {
       const res = await tools.get("teamwork")!.execute(
@@ -539,15 +537,9 @@ describe("C1: teamwork gate FAIL is delivered as blocked, not verified", () => {
         { sessionID: "coord-1" },
       );
       expect(res.content).toContain("is pending");
-      const done = await waitFor(() =>
-        synthetics.some((s) => s.text.includes("[Orchestra teamwork completion:")),
-      );
-      expect(done).toBe(true);
-      const completion = synthetics.find((s) =>
-        s.text.includes("[Orchestra teamwork completion:"),
-      )!;
-      expect(completion.text).toContain("No verified result");
-      expect(completion.text).not.toContain("Verified answer:");
+      const completionText = await teamworkCompletion;
+      expect(completionText).toContain("No verified result");
+      expect(completionText).not.toContain("Verified answer:");
     } finally {
       await cleanup?.();
     }
@@ -618,8 +610,7 @@ describe("C3: board/control authorization by caller session", () => {
         { sessionID: "owner-1" },
       );
       expect(byOwner.content).toContain("Cancelled");
-      // Let the aborted background run settle before cleanup.
-      await waitFor(() => true, 5);
+      // Cleanup (finally) cancels the aborted background run.
     } finally {
       await cleanup?.();
     }
