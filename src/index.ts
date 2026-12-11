@@ -195,7 +195,7 @@ function dispatchDirective(
   return [
     `[Orchestra ${role} command] The latest user message is the original request. Do not solve it inline and do not delegate it to a generic subagent.`,
     askFirst
-      ? "Ask concise scoping questions first, then call the tool with the user's answers."
+      ? `Use the \`question\` tool to ask concise scoping questions first (do not ask in plain text when \`question\` is available), then call the \`${role}\` tool with the user's answers in \`scopingContext\`.`
       : `Call the \`${role}\` tool now with these arguments, keeping the task verbatim. Resolve ambiguity internally; do not ask routine questions.`,
     JSON.stringify(args),
     `The ${role} pipeline controls every worker and verifier. ${WAIT_FOR_ORCHESTRA}`,
@@ -491,6 +491,7 @@ export default Plugin.define({
             directive: parsed.task
               ? dispatchDirective("teamwork", baseArgs, verificationMode(effectiveMode), true)
               : EMPTY_TASK_DIRECTIVE.teamwork,
+            ...(parsed.task ? { allowedTools: ["question"] } : {}),
           });
           await ctx.session.prompt({
             ...prompt,

@@ -45,6 +45,7 @@ export type CoordinatorRole = "boost" | "teamwork" | "swarm";
 export interface CoordinatorSessionMeta {
   role: CoordinatorRole;
   directive?: string;
+  allowedTools?: ReadonlySet<string>;
   registeredAt: number;
   injections: number;
   maxInjections: number;
@@ -53,6 +54,7 @@ export interface CoordinatorSessionMeta {
 
 export interface RegisterCoordinatorOptions {
   directive?: string;
+  allowedTools?: readonly string[];
   maxInjections?: number;
   ttlMs?: number;
   now?: number;
@@ -181,6 +183,7 @@ export function registerCoordinatorSession(
   coordinatorSessions.set(sessionID, {
     role,
     directive: options?.directive,
+    allowedTools: options?.allowedTools ? new Set(options.allowedTools) : undefined,
     registeredAt: options?.now ?? Date.now(),
     injections: 0,
     maxInjections:
@@ -388,7 +391,9 @@ export async function applyContextHook(
     } else {
       if (coordinatorMeta.directive) {
         for (const name of Object.keys(event.tools)) {
-          if (name !== coordinatorMeta.role) delete event.tools[name];
+          if (name !== coordinatorMeta.role && !coordinatorMeta.allowedTools?.has(name)) {
+            delete event.tools[name];
+          }
         }
       }
       coordinatorMeta.injections += 1;

@@ -151,4 +151,18 @@ describe("dispatch", () => {
     expect(event.tools).toEqual({ boost: {} });
     resetSessionRegistry();
   });
+
+  test("teamwork scoping directive preserves native question tool while stripping other tools", async () => {
+    registerCoordinatorSession("s-tw", "teamwork", {
+      directive: "Use the `question` tool first.",
+      allowedTools: ["question"],
+    });
+    const event = {
+      sessionID: "s-tw",
+      system: [] as Array<{ type: string; text?: string }>,
+      tools: { teamwork: {}, question: {}, shell: {}, subagent: {} },
+    };
+    await applyContextHook(event);
+    expect(event.tools).toEqual({ teamwork: {}, question: {} });
+  });
 });
