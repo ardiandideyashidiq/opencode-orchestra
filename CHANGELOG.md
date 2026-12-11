@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-11
+
+### Fixed
+- **Teamwork gate FAIL no longer reported as verified**: `launchTeamwork` maps `gateVerdict === "FAIL"` to a blocked completion instead of always returning a verified answer.
+- **Read-only guard strengthened**: normalized tool-name matching (camelCase/kebab) and delegation/control tools (`subagent`, `task`, `swarm_kill`, `swarm_model`, `swarm_channel`, `swarm_title`, `orchestra_cancel`) are now stripped/blocked in read-only sessions.
+- **Board/control authorization**: `swarm_board_post`/`read`/`wait_check` author and cursor identity derive from the caller session (impersonation rejected); coordinator-only operations and `orchestra_cancel`/`orchestra_status` check board/run ownership.
+- **Swarm spawn race & orphans**: roster names are reserved before any `await`, failed spawns roll back session/worktree, `tasks` is capped at 6 with settle semantics.
+- **Worktree merge labels from worker records**, `switchModel` no longer reports success when the host lacks `switchModel`, prompt delimiters escaped against untrusted reports, and secrets redacted from forwarded conversation context.
+
+### Added
+- **Per-worker timeout** (`workerTimeoutMs` plugin option, default 10m): `prompt`/`wait`/`context`/`generate`, the independent verifier, and the dynamic swarm control plane are raced against abort+timeout and interrupt hung workers.
+- **Board bounds & locking**: all channel mutations serialized, board capped at 1000 posts with oversized messages truncated, `@#channel` wakeups honored by peer-wait checks, and spawned workers' channels actually created/subscribed.
+
+### Changed
+- `settleWorkerPair` tolerates a single worker failure (synthesizes a failure placeholder; throws only when both fail); `swe_light` persists `failed` on gate FAIL; `swarm_kill` is exact-name only.
+- Run registry retains at most 100 finished runs; slash commands respect the pending-run guard; structured JSON logging for cleanup/delivery errors and missing host hooks.
+
 ## [2.5.1] - 2026-12-11
 
 ### Fixed
