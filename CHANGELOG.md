@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-11
+
+### Added
+- **Quiet delegation & verified-only completion** (PR #2): pending `/boost`, `/teamwork`, and `/swarm` sessions hold the coordinator (`holdCoordinator`) and strip tools until independent verification completes; completion turns carry `ORCHESTRA_COMPLETION` metadata and deliver only the verified answer or actionable blocker without internal handoffs.
+- **Boost sidebar history clear** (`/boost-clear-history`, palette: *"Clear Boost sidebar history"*): session-scoped hiding of completed Boost worker rows without touching active workers.
+- **Native OpenCode `question` tool for `/teamwork` scoping interviews**: `registerCoordinatorSession` supports `allowedTools`, preserving `question` alongside `teamwork` and instructing the coordinator to gather scoping answers via `question` before dispatching `teamwork` with `scopingContext`.
+
 ## [2.4.1] - 2026-12-06
 
 ### Changed
