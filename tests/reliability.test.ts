@@ -375,9 +375,12 @@ describe("Plugin Wiring Contract (src/index.ts)", () => {
     expect(synthetics[0].resume).toBe(false);
     expect(synthetics[0].text).toContain("Dispatched teamwork-");
 
-    // /swarm --worktree dispatches directly via synthetic
+    // /swarm --worktree dispatches directly via synthetic. A distinct
+    // session is used because slash commands now respect the pending-run
+    // guard (`hasPendingRun`): the teamwork run above is still in flight
+    // on "s1", so a second direct dispatch on the same session is held.
     await commands.get("swarm")!.execute({
-      sessionID: "s1",
+      sessionID: "s1-swarm",
       prompt: { text: "--worktree Audit src" },
       delivery: "steer",
     });

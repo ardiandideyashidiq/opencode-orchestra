@@ -31,7 +31,7 @@ Untuk pengembangan lokal: `bun install && bun run build`, lalu tambahkan `"packa
 
 ## Penggunaan
 
-Perintah `/boost`, `/teamwork`, dan `/swarm` mendelegasikan pekerjaan dan menunggu hasil terverifikasi sebelum menjawab. Sidebar TUI menampilkan aktivitas Boost untuk sesi yang sedang dibuka. Gunakan `/boost-clear-history` untuk menyembunyikan riwayat selesai tanpa menghapus sesi atau menghentikan pekerjaan yang sedang berjalan.
+Perintah `/boost`, `/teamwork`, dan `/swarm` mendelegasikan pekerjaan dan menunggu hasil terverifikasi sebelum menjawab. Sidebar TUI menampilkan aktivitas worker Orchestra (Boost, Teamwork, dan Swarm) untuk sesi yang sedang dibuka. Gunakan `/boost-clear-history` untuk menyembunyikan riwayat selesai tanpa menghapus sesi atau menghentikan pekerjaan yang sedang berjalan.
 
 ```text
 /boost Perbaiki race condition di connection pool dan tambahkan stress test

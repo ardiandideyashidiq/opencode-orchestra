@@ -4,6 +4,28 @@ import type { BoostSessionClient } from "./pipeline.js";
 const DEFAULT_MAX_TURNS = 8;
 const DEFAULT_MAX_CHARS = 8000;
 
+const SECRET_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
+  /\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,})\b/g,
+  /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*['"]?[^\s'"]{4,}/gi,
+];
+
+/** Redacts common credential shapes before conversation context is forwarded to workers/models. */
+export function redactSecrets(text: string): string {
+  let out = text;
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (match) => {
+      const eq = match.search(/[:=]/);
+      if (eq > 0 && /password|secret|key|token/i.test(match.slice(0, eq))) {
+        return `${match.slice(0, eq + 1)} [REDACTED]`;
+      }
+      return "[REDACTED]";
+    });
+  }
+  return out;
+}
+
 function extractMessageText(msg: SessionMessageLike): string {
   return (msg.content ?? [])
     .filter((p) => p.type === "text" && typeof p.text === "string")
@@ -64,7 +86,7 @@ export async function extractConversationContext(
     return undefined;
   }
 
-  let combined = turns.join("\n\n");
+  let combined = redactSecrets(turns.join("\n\n"));
   if (combined.length > maxChars) {
     const slice = combined.slice(combined.length - maxChars);
     const firstNewline = slice.indexOf("\n");
@@ -120,6 +142,15 @@ export function hasReportUnresolvedGaps(report: string): boolean {
         /\bFatal Functional Bug\b/i.test(body) ||
         /\bShallow Verification\b/i.test(body) ||
         /\b(?:Critical|Blocking)\b/i.test(body)
+      ) {
+        return true;
+      }
+      // A "Minor" label does not excuse material harm keywords (data loss,
+      // crashes, corruption, security bypass, credential leaks).
+      if (
+        /\b(data loss|data-loss|corrupt(?:ion|ed)?|crash(?:es|ed|ing)?|security bypass|auth bypass|credential leak|secret leak|silently (?:drop|lose|delete)|los(?:e|es|ing) (?:data|rows|records)|bypass)\b/i.test(
+          body,
+        )
       ) {
         return true;
       }

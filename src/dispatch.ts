@@ -40,11 +40,21 @@ export interface RunRegistry {
   list(sessionID?: string): RunRecord[];
 }
 
-export function createRunRegistry(): RunRegistry {
+export const MAX_RETAINED_RUNS = 100;
+
+export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry {
   const runs = new Map<string, RunRecord>();
+  const prune = () => {
+    if (runs.size <= maxRetained) return;
+    for (const [id, rec] of runs) {
+      if (runs.size <= maxRetained) break;
+      if (rec.status !== "running") runs.delete(id);
+    }
+  };
   return {
     register(record) {
       runs.set(record.runID, record);
+      prune();
     },
     updateProgress(runID, progress) {
       const rec = runs.get(runID);
@@ -182,7 +192,16 @@ export function dispatchBackground(options: DispatchOptions): string {
     })
     .catch((error) => {
       release();
-      console.error(`Orchestra ${runID}: completion delivery failed`, error);
+      console.error(
+        JSON.stringify({
+          level: "error",
+          event: "orchestra.completion_delivery_failed",
+          runID,
+          role,
+          sessionID,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
     });
   return runID;
 }

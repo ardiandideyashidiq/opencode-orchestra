@@ -78,6 +78,9 @@ export async function listChannels(
   return Array.isArray(raw) ? (raw as BoardChannel[]) : [];
 }
 
+export const MAX_BOARD_POSTS = 1000;
+export const MAX_BOARD_MESSAGE_CHARS = 8000;
+
 export async function createChannel(
   storage: PluginStorage,
   boardId: string,
@@ -90,19 +93,21 @@ export async function createChannel(
   if (!normalized || normalized === "main") {
     throw new Error(`Invalid channel name "${name}".`);
   }
-  const existing = await listChannels(storage, boardId);
-  const found = existing.find((c) => c.name === normalized);
-  if (found) return found;
-  const channel: BoardChannel = {
-    name: normalized,
-    ...(topic ? { topic } : {}),
-    creator: normalizeRecipient(creator),
-    subscribers: Array.from(new Set([normalizeRecipient(creator), ...subscribers.map(normalizeRecipient)])),
-    archived: false,
-    createdAt: Date.now(),
-  };
-  await storage.set(channelsKey(boardId), [...existing, channel]);
-  return channel;
+  return withBoardLock(channelsKey(boardId), async () => {
+    const existing = await listChannels(storage, boardId);
+    const found = existing.find((c) => c.name === normalized);
+    if (found) return found;
+    const channel: BoardChannel = {
+      name: normalized,
+      ...(topic ? { topic } : {}),
+      creator: normalizeRecipient(creator),
+      subscribers: Array.from(new Set([normalizeRecipient(creator), ...subscribers.map(normalizeRecipient)])),
+      archived: false,
+      createdAt: Date.now(),
+    };
+    await storage.set(channelsKey(boardId), [...existing, channel]);
+    return channel;
+  });
 }
 
 export async function updateChannelSubscription(
@@ -114,15 +119,17 @@ export async function updateChannelSubscription(
 ): Promise<BoardChannel | undefined> {
   const normalized = name.trim().replace(/^#+/, "").toLowerCase();
   const memberNorm = normalizeRecipient(member);
-  const existing = await listChannels(storage, boardId);
-  const target = existing.find((c) => c.name === normalized);
-  if (!target) return undefined;
-  const subs = new Set(target.subscribers.map(normalizeRecipient));
-  if (subscribe) subs.add(memberNorm);
-  else subs.delete(memberNorm);
-  target.subscribers = Array.from(subs);
-  await storage.set(channelsKey(boardId), existing);
-  return target;
+  return withBoardLock(channelsKey(boardId), async () => {
+    const existing = await listChannels(storage, boardId);
+    const target = existing.find((c) => c.name === normalized);
+    if (!target) return undefined;
+    const subs = new Set(target.subscribers.map(normalizeRecipient));
+    if (subscribe) subs.add(memberNorm);
+    else subs.delete(memberNorm);
+    target.subscribers = Array.from(subs);
+    await storage.set(channelsKey(boardId), existing);
+    return target;
+  });
 }
 
 export async function archiveChannel(
@@ -131,12 +138,14 @@ export async function archiveChannel(
   name: string,
 ): Promise<boolean> {
   const normalized = name.trim().replace(/^#+/, "").toLowerCase();
-  const existing = await listChannels(storage, boardId);
-  const target = existing.find((c) => c.name === normalized);
-  if (!target) return false;
-  target.archived = true;
-  await storage.set(channelsKey(boardId), existing);
-  return true;
+  return withBoardLock(channelsKey(boardId), async () => {
+    const existing = await listChannels(storage, boardId);
+    const target = existing.find((c) => c.name === normalized);
+    if (!target) return false;
+    target.archived = true;
+    await storage.set(channelsKey(boardId), existing);
+    return true;
+  });
 }
 
 export async function readBoard(
@@ -159,13 +168,26 @@ export async function readBoard(
 
 const boardWriteLocks = new Map<string, Promise<unknown>>();
 
+/** Serializes read-modify-write sections per lock key (in-process). */
+export async function withBoardLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = boardWriteLocks.get(lockKey) ?? Promise.resolve();
+  const run = prev.catch(() => undefined).then(fn);
+  boardWriteLocks.set(lockKey, run);
+  try {
+    return await run;
+  } finally {
+    if (boardWriteLocks.get(lockKey) === run) {
+      boardWriteLocks.delete(lockKey);
+    }
+  }
+}
+
 export async function postToBoard(
   storage: PluginStorage,
   boardId: string,
   entry: Omit<BoardPost, "seq" | "timestamp">,
 ): Promise<BoardPost> {
-  const prev = boardWriteLocks.get(boardId) ?? Promise.resolve();
-  const run = prev.catch(() => undefined).then(async () => {
+  return withBoardLock(boardKey(boardId), async () => {
     if (entry.channel) {
       const chName = entry.channel.trim().replace(/^#+/, "").toLowerCase();
       const channels = await listChannels(storage, boardId);
@@ -175,32 +197,30 @@ export async function postToBoard(
       }
     }
     const existing = await readBoard(storage, boardId, 0);
+    if (existing.length >= MAX_BOARD_POSTS) {
+      throw new Error(`Board "${boardId}" is full (${MAX_BOARD_POSTS} posts). Archive or clear it before posting more.`);
+    }
+    const cappedMessage =
+      entry.message.length > MAX_BOARD_MESSAGE_CHARS
+        ? `${entry.message.slice(0, MAX_BOARD_MESSAGE_CHARS)}\n...(message truncated at ${MAX_BOARD_MESSAGE_CHARS} chars)`
+        : entry.message;
     const nextSeq =
       existing.length > 0
         ? Math.max(0, ...existing.map((p) => p.seq)) + 1
         : 1;
-    const mentions = parseMentions(entry.message);
+    const mentions = parseMentions(cappedMessage);
     const post: BoardPost = {
       seq: nextSeq,
       author: entry.author,
       ...(entry.to ? { to: entry.to } : {}),
       ...(entry.channel ? { channel: entry.channel } : {}),
       ...(mentions.length > 0 ? { mentions } : {}),
-      message: entry.message,
+      message: cappedMessage,
       timestamp: Date.now(),
     };
     await storage.set(boardKey(boardId), [...existing, post]);
     return post;
   });
-
-  boardWriteLocks.set(boardId, run);
-  try {
-    return await run;
-  } finally {
-    if (boardWriteLocks.get(boardId) === run) {
-      boardWriteLocks.delete(boardId);
-    }
-  }
 }
 
 export interface BoardHead {
@@ -254,7 +274,7 @@ export interface PeerWaitStatus {
   hasUnreadPeerActivity: boolean;
 }
 
-function matchesWorkerOrGroup(mention: string, targetId: string): boolean {
+export function matchesWorkerOrGroup(mention: string, targetId: string): boolean {
   if (mention === "all" || mention === targetId) return true;
   // Numbered group @prefix routing: @worker matches worker-1, worker-2, ...
   if (targetId.startsWith(`${mention}-`) && /^\d+$/.test(targetId.slice(mention.length + 1))) {
@@ -275,16 +295,31 @@ export async function checkPeerWait(
   const latestSeq =
     allNew.length > 0 ? Math.max(afterSeq, ...allNew.map((p) => p.seq)) : afterSeq;
   const targetId = normalizeRecipient(workerId);
+  // `@#channel` mentions wake subscribed workers (mirrors notifyMentions routing).
+  let subscribedChannels = new Set<string>();
+  try {
+    const channels = await listChannels(storage, boardId);
+    subscribedChannels = new Set(
+      channels
+        .filter((c) => !c.archived && c.subscribers.some((s) => normalizeRecipient(s) === targetId))
+        .map((c) => c.name),
+    );
+  } catch {
+    subscribedChannels = new Set<string>();
+  }
   const unreadForWorker = allNew.filter((p) => {
     if (normalizeRecipient(p.author) === targetId) return false;
     const normalizedTo = p.to ? normalizeRecipient(p.to) : "";
     const normalizedMentions = Array.isArray(p.mentions)
       ? p.mentions.map(normalizeRecipient)
       : [];
+    const channelMentions = parseChannelMentions(p.message);
+    const hasChannelTarget = channelMentions.some((ch) => subscribedChannels.has(ch));
     const hasExplicitTarget = Boolean(normalizedTo) || normalizedMentions.length > 0;
-    if (!hasExplicitTarget) return !mentionsOnly;
+    if (!hasExplicitTarget) return hasChannelTarget || !mentionsOnly;
     return (
-      (normalizedTo && matchesWorkerOrGroup(normalizedTo, targetId)) ||
+      hasChannelTarget ||
+      Boolean(normalizedTo && matchesWorkerOrGroup(normalizedTo, targetId)) ||
       normalizedMentions.some((m) => matchesWorkerOrGroup(m, targetId))
     );
   });

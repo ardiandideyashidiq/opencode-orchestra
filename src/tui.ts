@@ -11,18 +11,26 @@ type Message = ReturnType<Sessions["message"]["list"]>[number];
 type Part = Extract<Message, { type: "assistant" }>["content"][number];
 
 const BOOST_WORKER = /^(?:Boost (?:Deep(?:Coder|Investigator) (?:L0|(?:Improvement|Fix) #\d+)|Orchestrator Verify #\d+|Final Verifier(?: Recheck #\d+)?)|Teamwork .+|Swarm .+|Orchestra Verifier.*)$/;
-const MAX_WORKERS = 4;
+const MAX_WORKERS = 6;
 const graphemes = new Intl.Segmenter();
+
+function stringWidth(text: string): number {
+  const bunAny = (globalThis as { Bun?: { stringWidth?: (s: string) => number } }).Bun;
+  if (typeof bunAny?.stringWidth === "function") return bunAny.stringWidth(text);
+  let width = 0;
+  for (const { segment } of graphemes.segment(text)) width += segment.length === 1 ? 1 : 2;
+  return width;
+}
 
 function fit(text: string, width: number): string {
   const line = text.replace(/\s+/g, " ").trim();
-  if (Bun.stringWidth(line) <= width) return line;
+  if (stringWidth(line) <= width) return line;
   if (width <= 3) return ".".repeat(Math.max(0, width));
 
   let prefix = "";
   let remaining = width - 3;
   for (const { segment } of graphemes.segment(line)) {
-    remaining -= Bun.stringWidth(segment);
+    remaining -= stringWidth(segment);
     if (remaining < 0) break;
     prefix += segment;
   }
@@ -43,7 +51,7 @@ function visibleWorkers(sessions: Sessions, parentID: string, clearedAt: number)
 
 function workerRow(ctx: Context, id: string, width: () => number) {
   const sessions = ctx.data.session;
-  onMount(() => void sessions.message.sync(id).catch(() => {}));
+  onMount(() => { if (typeof sessions.message.sync === "function") void sessions.message.sync(id).catch(() => {}); });
 
   const worker = createMemo(() => {
     const session = sessions.get(id);
@@ -108,7 +116,7 @@ function workerRow(ctx: Context, id: string, width: () => number) {
             get style() { return { fg: ctx.theme.text.muted }; },
             get children() {
               const name = fit(worker().name, nameWidth());
-              const padding = Math.max(0, nameWidth() - Bun.stringWidth(name) + 2);
+              const padding = Math.max(0, nameWidth() - stringWidth(name) + 2);
               return `${" ".repeat(padding)}${fit(worker().model, modelWidth())}`;
             },
           }),
@@ -137,7 +145,7 @@ export default Plugin.define({
       mode: "global",
       commands: [{
         id: "opencode.orchestra.clear-history",
-        title: "Clear Boost sidebar history",
+        title: "Clear Orchestra sidebar history",
         group: "Session",
         slash: { name: "boost-clear-history" },
         palette: true,
@@ -171,7 +179,7 @@ export default Plugin.define({
               get backgroundColor() { return ctx.theme.background.raised.high; },
               children: jsx("text", {
                 get fg() { return ctx.theme.hue.interactive[200]; },
-                children: jsx("b", { children: "Boost" }),
+                children: jsx("b", { children: "Orchestra" }),
               }),
             }) : null,
             jsx("box", {

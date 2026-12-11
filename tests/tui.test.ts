@@ -69,7 +69,7 @@ test("Boost sidebar scopes workers and distinguishes live tools from waiting", a
   const running = spans.find((span) => span.text.includes("Running:"));
   const waiting = spans.find((span) => span.text.includes("Waiting to start"));
   expect(running?.fg.buffer).not.toEqual(waiting?.fg.buffer);
-  expect(spans.find((span) => span.text.includes("Boost"))?.bg.buffer)
+  expect(spans.find((span) => span.text.includes("Orchestra"))?.bg.buffer)
     .not.toEqual(spans.find((span) => span.text.includes("Completed"))?.bg.buffer);
 
   await clearHistory();

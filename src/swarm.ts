@@ -16,10 +16,13 @@ import {
   type SwarmMode,
 } from "./parser.js";
 import {
+  raceWithTimeout,
   runIsolatedWorker,
   throwIfAborted,
   type BoostSessionClient,
 } from "./pipeline.js";
+import { escapePromptTags } from "./prompts.js";
+import { registerBoardOwner } from "./session-registry.js";
 
 export interface SwarmWorktreeClient {
   create(input: {
@@ -44,6 +47,7 @@ export interface SwarmPipelineOptions {
   storage?: PluginStorage;
   worktree?: SwarmWorktreeClient;
   modelOverride?: ModelRef;
+  timeoutMs?: number;
   onProgress?: (status: string) => void | Promise<void>;
   signal?: AbortSignal;
 }
@@ -80,15 +84,23 @@ export function buildSwarmClassifyPrompt(task: string): string {
     "",
     "Reply with ONLY one word: `fanout` or `pipeline`.",
     "",
-    `<task>\n${task}\n</task>`,
+    `<task>\n${escapePromptTags(task)}\n</task>`,
   ].join("\n");
 }
 
 function renderSwarmContextBlock(additionalContext?: string): string {
   const trimmed = additionalContext?.trim();
   if (!trimmed) return "";
-  return `\n\n<additional_context>\n${trimmed}\n</additional_context>`;
+  return `\n\n<additional_context>\n${escapePromptTags(trimmed)}\n</additional_context>`;
 }
+
+export function truncatePromptText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n...(truncated at ${maxChars} chars)`;
+}
+
+export const MAX_SWARM_WORKER_OUTPUT_CHARS = 12000;
+export const MAX_SWARM_BOARD_LOG_CHARS = 20000;
 
 export function buildSwarmSlicePlannerPrompt(
   task: string,
@@ -100,7 +112,7 @@ export function buildSwarmSlicePlannerPrompt(
     "Each slice should cover a clear aspect (e.g., subsystem, perspective, risk area, or verification angle).",
     `Output ONLY a numbered list of ${workerCount} concise one-line slice descriptions.`,
     "",
-    `<objective>\n${task}\n</objective>${renderSwarmContextBlock(additionalContext)}`,
+    `<objective>\n${escapePromptTags(task)}\n</objective>${renderSwarmContextBlock(additionalContext)}`,
   ].join("\n");
 }
 
@@ -111,20 +123,24 @@ export function buildSwarmWorkerPrompt(
   stageLabel: string,
   boardId?: string,
   additionalContext?: string,
+  sharedWorkspaceReadOnly?: boolean,
 ): string {
   const boardSection = boardId
     ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` (with \`workerId="${workerId}"\`, optional \`channel\`) at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`, optional \`channel\`, and \`@worker-N\` mentions to tag peers).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
     : "";
 
-  return `You are **Swarm Worker (${workerId})** in stage **${stageLabel}**.
+  const readOnlySection = sharedWorkspaceReadOnly
+    ? "\n\n> [!IMPORTANT] You are running in a shared workspace without an isolated worktree. Do NOT modify any files; report findings only."
+    : "";
+  return `You are **Swarm Worker (${workerId})** in stage **${stageLabel}**.${readOnlySection}
 A Synthesizer agent will later review all workers' contributions and consolidate the best elements.
 
 <objective>
-${task}
+${escapePromptTags(task)}
 </objective>${renderSwarmContextBlock(additionalContext)}
 
 <assigned_slice>
-${slice}
+${escapePromptTags(slice)}
 </assigned_slice>${boardSection}
 
 ## Rules
@@ -146,15 +162,15 @@ export function buildSwarmCritiqueWorkerPrompt(
 Review the Stage 1 Swarm Blackboard and worker outputs below.
 
 <objective>
-${task}
+${escapePromptTags(task)}
 </objective>${renderSwarmContextBlock(additionalContext)}
 
 <swarm_blackboard>
-${blackboard}
+${escapePromptTags(blackboard)}
 </swarm_blackboard>
 
 <stage1_outputs>
-${stage1Outputs}
+${escapePromptTags(stage1Outputs)}
 </stage1_outputs>
 
 ## Rules
@@ -176,15 +192,15 @@ export function buildSwarmSentinelPrompt(
 Audit the Stage 1 worker outputs for silent omissions, unverified claims, and integration risks across slices.
 
 <objective>
-${task}
+${escapePromptTags(task)}
 </objective>${renderSwarmContextBlock(additionalContext)}
 
 <swarm_blackboard>
-${blackboard}
+${escapePromptTags(blackboard)}
 </swarm_blackboard>
 
 <stage1_outputs>
-${stage1Outputs}
+${escapePromptTags(stage1Outputs)}
 </stage1_outputs>
 
 ## Rules
@@ -202,22 +218,22 @@ export function buildSwarmSynthesizerPrompt(
   additionalContext?: string,
 ): string {
   const critiqueSection = critiqueReport
-    ? `\n\n<stage2_critique>\n${critiqueReport}\n</stage2_critique>`
+    ? `\n\n<stage2_critique>\n${escapePromptTags(critiqueReport)}\n</stage2_critique>`
     : "";
 
   return `You are the **Swarm Synthesizer** (${mode === "pipeline" ? "Pipeline Conductor" : "Swarm Orchestrator"}).
 Consolidate all parallel workers' contributions into a single authoritative final response.
 
 <objective>
-${task}
+${escapePromptTags(task)}
 </objective>${renderSwarmContextBlock(additionalContext)}
 
 <swarm_blackboard>
-${blackboard}
+${escapePromptTags(blackboard)}
 </swarm_blackboard>
 
 <worker_outputs>
-${workerOutputs}
+${escapePromptTags(workerOutputs)}
 </worker_outputs>${critiqueSection}
 
 ## Instructions
@@ -259,18 +275,24 @@ async function resolveSwarmMode(
   sessionID: string,
   task: string,
   requestedMode: SwarmMode,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<ResolvedSwarmMode> {
   if (requestedMode === "fanout" || requestedMode === "pipeline") {
     return requestedMode;
   }
 
   try {
-    const res = await sessionClient.generate({
-      sessionID,
-      prompt: buildSwarmClassifyPrompt(task),
-    });
+    const res = await raceWithTimeout(
+      sessionClient.generate({
+        sessionID,
+        prompt: buildSwarmClassifyPrompt(task),
+      }),
+      { signal, timeoutMs, label: "Swarm mode classification" },
+    );
     return parseSwarmClassifierDecision(res.text, task);
   } catch {
+    if (signal?.aborted) throw new Error("Swarm pipeline aborted.");
     return heuristicClassifySwarm(task);
   }
 }
@@ -281,14 +303,20 @@ async function planSwarmSlices(
   task: string,
   workerCount: number,
   additionalContext?: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<string[]> {
   try {
-    const res = await sessionClient.generate({
-      sessionID,
-      prompt: buildSwarmSlicePlannerPrompt(task, workerCount, additionalContext),
-    });
+    const res = await raceWithTimeout(
+      sessionClient.generate({
+        sessionID,
+        prompt: buildSwarmSlicePlannerPrompt(task, workerCount, additionalContext),
+      }),
+      { signal, timeoutMs, label: "Swarm slice planning" },
+    );
     return parseSwarmSlices(res.text, workerCount, task);
   } catch {
+    if (signal?.aborted) throw new Error("Swarm pipeline aborted.");
     return parseSwarmSlices("", workerCount, task);
   }
 }
@@ -308,6 +336,7 @@ export async function runSwarmPipeline(
     storage,
     worktree,
     modelOverride,
+    timeoutMs,
     onProgress,
     signal,
   } = options;
@@ -316,6 +345,7 @@ export async function runSwarmPipeline(
   const workerCount = Math.max(2, Math.min(6, safeWorkers));
   const childSessionIDs: string[] = [];
   const boardId = `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  registerBoardOwner(boardId, sessionID);
 
   throwIfAborted(signal, "Swarm pipeline");
   const parentContext = await extractConversationContext(
@@ -333,6 +363,8 @@ export async function runSwarmPipeline(
     sessionID,
     task,
     requestedMode,
+    signal,
+    timeoutMs,
   );
   throwIfAborted(signal, "Swarm pipeline");
 
@@ -342,6 +374,8 @@ export async function runSwarmPipeline(
     task,
     workerCount,
     effectiveContext,
+    signal,
+    timeoutMs,
   );
   throwIfAborted(signal, "Swarm pipeline");
 
@@ -408,8 +442,12 @@ export async function runSwarmPipeline(
     );
 
     const settled = await Promise.allSettled(
-      slices.map((slice, idx) =>
-        runIsolatedWorker(
+      slices.map((slice, idx) => {
+        // Worktree isolation was requested but this worker fell back to the
+        // shared workspace: force read-only so parallel workers cannot
+        // clobber each other's edits there.
+        const sharedReadOnly = Boolean(useWorktree && worktreeFallbacks[idx]);
+        return runIsolatedWorker(
           sessionClient,
           sessionID,
           `Swarm Worker #${idx + 1}`,
@@ -420,22 +458,27 @@ export async function runSwarmPipeline(
             mode === "pipeline" ? "Stage 1 (Generate/Explore)" : "Parallel Fan-Out",
             storage ? boardId : undefined,
             effectiveContext,
+            sharedReadOnly,
           ),
           modelOverride,
           signal,
           createdWorktrees[idx],
           undefined,
-          storage
-            ? {
-                swarmWorker: {
-                  boardId,
-                  workerId: `worker-${idx + 1}`,
-                  initialSeenSeq: seedSeq,
-                },
-              }
-            : undefined,
-        ),
-      ),
+          {
+            ...(sharedReadOnly ? { readOnly: true } : {}),
+            timeoutMs,
+            ...(storage
+              ? {
+                  swarmWorker: {
+                    boardId,
+                    workerId: `worker-${idx + 1}`,
+                    initialSeenSeq: seedSeq,
+                  },
+                }
+              : {}),
+          },
+        );
+      }),
     );
     throwIfAborted(signal, "Swarm pipeline");
 
@@ -478,7 +521,7 @@ export async function runSwarmPipeline(
     const workerOutputsText = succeeded
       .map(
         (r) =>
-          `<worker id="${r.id}" slice="${r.slice}">\n${r.output}\n</worker>`,
+          `<worker id="${r.id}" slice="${escapePromptTags(r.slice)}">\n${escapePromptTags(truncatePromptText(r.output ?? "", MAX_SWARM_WORKER_OUTPUT_CHARS))}\n</worker>`,
       )
       .join("\n\n");
 
@@ -505,7 +548,7 @@ export async function runSwarmPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -521,7 +564,7 @@ export async function runSwarmPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
       ]);
       if (signal?.aborted) {
@@ -579,12 +622,15 @@ export async function runSwarmPipeline(
         if (posts.length > 0) {
           boardLogSection =
             "\n\n<shared_board_log>\n" +
-            posts
-              .map(
-                (p) =>
-                  `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
-              )
-              .join("\n") +
+            truncatePromptText(
+              posts
+                .map(
+                  (p) =>
+                    `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                )
+                .join("\n"),
+              MAX_SWARM_BOARD_LOG_CHARS,
+            ) +
             "\n</shared_board_log>";
         }
       } catch {
@@ -609,17 +655,15 @@ export async function runSwarmPipeline(
       signal,
       undefined,
       undefined,
-      { readOnly: true },
+      { readOnly: true, timeoutMs },
     );
     childSessionIDs.push(synthRes.sessionID);
 
     completedNormally = true;
-    const preservedWorktrees = createdWorktrees
-      .filter((wt): wt is { directory: string } => Boolean(wt))
-      .map((wt) => wt.directory);
+    const preservedWorktrees = records.filter((r) => r.worktreeDirectory);
     const worktreeNote =
       preservedWorktrees.length > 0
-        ? `\n\n### Preserved Worker Worktrees (Review & Merge Before Cleanup)\n${preservedWorktrees.map((dir, i) => `- worker-${i + 1}: \`${dir}\``).join("\n")}`
+        ? `\n\n### Preserved Worker Worktrees (Review & Merge Before Cleanup)\n${preservedWorktrees.map((r) => `- ${r.id}: \`${r.worktreeDirectory}\``).join("\n")}`
         : "";
     return {
       boardId,

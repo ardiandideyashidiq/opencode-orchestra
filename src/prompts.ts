@@ -1,15 +1,60 @@
 import type { ResolvedBoostMode } from "./parser.js";
 
+export const PROMPT_DELIMITER_TAGS = [
+  "original_task",
+  "additional_context",
+  "prior_attempt",
+  "candidate_report",
+  "orchestrator_feedback",
+  "task",
+  "implementer_handoff",
+  "reviewer_findings",
+  "critic_findings",
+  "subject_report",
+  "reviewer_report",
+  "critic_report",
+  "explorer_report",
+  "empirical_challenger_report",
+  "independent_verifier_report",
+  "proposal",
+  "cumulative_open_issues_ledger",
+  "scoping_context",
+  "objective",
+  "assigned_slice",
+  "swarm_blackboard",
+  "stage1_outputs",
+  "stage2_critique",
+  "worker_outputs",
+  "shared_board_log",
+  "workspace_vcs_diff",
+  "untrusted_report",
+  "board_message",
+] as const;
+
+const DELIMITER_CLOSE_RE = new RegExp(
+  `</(${PROMPT_DELIMITER_TAGS.join("|")})\\s*>`,
+  "gi",
+);
+
+/**
+ * Neutralizes closing delimiter tags inside untrusted content so a worker
+ * report cannot break out of its <tag> block and inject instructions.
+ * `</prior_attempt>` becomes `< /prior_attempt>` (still readable as evidence).
+ */
+export function escapePromptTags(text: string): string {
+  return text.replace(DELIMITER_CLOSE_RE, "< /$1>");
+}
+
 function renderAdditionalContextBlock(additionalContext?: string): string {
   const trimmed = additionalContext?.trim();
   if (!trimmed) return "";
-  return `\n\n<additional_context>\n${trimmed}\n</additional_context>`;
+  return `\n\n<additional_context>\n${escapePromptTags(trimmed)}\n</additional_context>`;
 }
 
 function renderOrchestratorFeedbackBlock(feedback?: string): string {
   const trimmed = feedback?.trim();
   if (!trimmed) return "";
-  return `\n\n<orchestrator_feedback>\n${trimmed}\n</orchestrator_feedback>`;
+  return `\n\n<orchestrator_feedback>\n${escapePromptTags(trimmed)}\n</orchestrator_feedback>`;
 }
 
 export function buildClassifyPrompt(
@@ -35,7 +80,7 @@ export function buildCoderWorkerL0Prompt(
 Implement a complete, working solution for the task below.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderAdditionalContextBlock(additionalContext)}
 
 ## Rules
@@ -86,11 +131,11 @@ Your job is to verify the prior attempt and fix any real defects, missing edge c
 You are NOT a rubber stamp, but do NOT invent nitpicks or churn working code: if the prior attempt is genuinely complete and verified by tests, confirm it concisely with primary evidence and make zero unnecessary edits.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderAdditionalContextBlock(additionalContext)}${renderOrchestratorFeedbackBlock(spotCheckFeedback)}
 
 <prior_attempt>
-${priorAttempt}
+${escapePromptTags(priorAttempt)}
 </prior_attempt>
 
 ## Workflow
@@ -127,7 +172,7 @@ export function buildInvestigatorWorkerL0Prompt(
 Your job is to perform a thorough, evidence-backed technical investigation of the task below WITHOUT modifying source files.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderAdditionalContextBlock(additionalContext)}
 
 ## Rules
@@ -158,11 +203,11 @@ Your job is to verify the prior investigation and close any real gaps, inaccurac
 You are NOT a rubber stamp, but do NOT fabricate churn: if the prior investigation is genuinely complete and backed by primary evidence, confirm it concisely without inventing issues.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderAdditionalContextBlock(additionalContext)}${renderOrchestratorFeedbackBlock(spotCheckFeedback)}
 
 <prior_attempt>
-${priorAttempt}
+${escapePromptTags(priorAttempt)}
 </prior_attempt>
 
 ## Workflow
@@ -196,11 +241,11 @@ export function buildOrchestratorVerifyPrompt(
   return `You are the Boost Orchestrator performing an independent final spot-check (${mode} pipeline).
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderAdditionalContextBlock(additionalContext)}
 
 <candidate_report>
-${finalReport}
+${escapePromptTags(finalReport)}
 </candidate_report>
 
 ## Instructions

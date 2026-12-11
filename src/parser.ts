@@ -187,21 +187,54 @@ const CODER_KEYWORDS =
   /\b(implement|fix|refactor|optimize|add|create|write|build|update|migrate|patch|remove|delete|buat|perbaiki|ubah|tambah|optimasi)\b/i;
 
 export function heuristicClassifyTask(task: string): ResolvedBoostMode {
+  // Explicit read-only intent wins even when coder verbs are also present
+  // (e.g. "trace X without modifying, then ...").
+  if (/\b(without modifying|read[- ]only|do not modify|don't modify|jangan ubah(?:kan)?|tanpa mengubah)\b/i.test(task)) {
+    return "investigate";
+  }
   const hasInvestigate = INVESTIGATE_KEYWORDS.test(task);
   const hasCoder = CODER_KEYWORDS.test(task);
   if (hasInvestigate && !hasCoder) return "investigate";
   return "coder";
 }
 
+const NEGATION_TOKENS = new Set(["not", "no", "never", "bukan", "jangan", "non", "instead"]);
+
+/**
+ * Finds the earliest non-negated occurrence among candidate patterns.
+ * A match is skipped when a negation token appears in the 3 words before it
+ * (e.g. "bukan pipeline, ini fanout" -> fanout wins).
+ */
+export function earliestModeMatch<T>(
+  text: string,
+  candidates: ReadonlyArray<{ mode: T; pattern: RegExp }>,
+): T | undefined {
+  const normalized = text.trim().toLowerCase();
+  let best: { mode: T; index: number } | undefined;
+  for (const { mode, pattern } of candidates) {
+    const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
+    const re = new RegExp(pattern.source, flags);
+    for (const match of normalized.matchAll(re)) {
+      const index = match.index ?? 0;
+      // Negation scope ends at a clause separator (, . ; :): only tokens in
+      // the same clause immediately before the match count as negating it.
+      const clause = normalized.slice(0, index).split(/[,.;:]/).pop() ?? "";
+      const before = clause.split(/[^a-z_]+/).filter(Boolean);
+      const window = before.slice(-3);
+      if (window.some((w) => NEGATION_TOKENS.has(w))) continue;
+      if (!best || index < best.index) best = { mode, index };
+      break;
+    }
+  }
+  return best?.mode;
+}
+
 export function parseClassifierDecision(output: string, fallbackTask: string): ResolvedBoostMode {
-  const normalized = output.trim().toLowerCase();
-  if (normalized.includes("investigate") || normalized.includes("deepinvestigator")) {
-    return "investigate";
-  }
-  if (normalized.includes("coder") || normalized.includes("deepcoder")) {
-    return "coder";
-  }
-  return heuristicClassifyTask(fallbackTask);
+  const mode = earliestModeMatch(output, [
+    { mode: "investigate" as const, pattern: /\b(?:investigate|deepinvestigator)\b/ },
+    { mode: "coder" as const, pattern: /\b(?:coder|deepcoder)\b/ },
+  ]);
+  return mode ?? heuristicClassifyTask(fallbackTask);
 }
 
 export function parseVerificationDecision(output: string): {
@@ -209,29 +242,31 @@ export function parseVerificationDecision(output: string): {
   reason: string;
 } {
   const trimmed = output.trim();
-  const firstLine = trimmed.split(/\r?\n/, 1)[0] ?? "";
-  const firstLineClean = firstLine.replace(/[*`_]/g, "").trim();
-  const cleaned = trimmed.replace(/[*`_]/g, "");
-
-  if (/\bVERDICT:\s*FAIL\b/i.test(firstLineClean)) {
-    return { passed: false, reason: trimmed };
+  // Cap reason length so gate summaries / QA ledgers do not duplicate the
+  // entire report every round (prompts ask for a concise verdict line first).
+  const reason = trimmed.length > 1000 ? `${trimmed.slice(0, 1000)}\n...(verdict reason truncated)` : trimmed;
+  const clean = (s: string) => s.replace(/[*`_]/g, "").trim();
+  // Anchor verdict parsing to the first 3 non-empty lines: instructions say
+  // workers must start with the verdict. A PASS there wins even if the body
+  // later quotes a FAIL (and vice versa).
+  const headLines = trimmed
+    .split(/\r?\n/)
+    .map(clean)
+    .filter(Boolean)
+    .slice(0, 3);
+  const head = headLines.join("\n");
+  const passIdx = head.search(/\bVERDICT:\s*PASS\b/i);
+  const failIdx = head.search(/\bVERDICT:\s*FAIL\b/i);
+  if (passIdx >= 0 && (failIdx < 0 || passIdx < failIdx)) return { passed: true, reason };
+  if (failIdx >= 0) return { passed: false, reason };
+  const firstLine = headLines[0] ?? "";
+  if (/\bFAIL\b/i.test(firstLine) && !/\bPASS\b/i.test(firstLine)) {
+    return { passed: false, reason };
   }
-  if (/\bVERDICT:\s*PASS\b/i.test(firstLineClean)) {
-    return { passed: true, reason: trimmed };
+  if (/\bPASS\b/i.test(firstLine) && !/\bFAIL\b/i.test(firstLine)) {
+    return { passed: true, reason };
   }
-  if (/\bVERDICT:\s*FAIL\b/i.test(cleaned)) {
-    return { passed: false, reason: trimmed };
-  }
-  if (/\bVERDICT:\s*PASS\b/i.test(cleaned)) {
-    return { passed: true, reason: trimmed };
-  }
-  if (/\bFAIL\b/i.test(firstLineClean) && !/\bPASS\b/i.test(firstLineClean)) {
-    return { passed: false, reason: trimmed };
-  }
-  if (/\bPASS\b/i.test(firstLineClean) && !/\bFAIL\b/i.test(firstLineClean)) {
-    return { passed: true, reason: trimmed };
-  }
-  return { passed: false, reason: trimmed };
+  return { passed: false, reason };
 }
 
 export type TeamworkMode =
@@ -407,15 +442,16 @@ export function parseTeamworkClassifierDecision(
   output: string,
   fallbackTask: string,
 ): ResolvedTeamworkMode {
-  const normalized = output.trim().toLowerCase();
-  if (/\bcolosseum\b/.test(normalized)) return "colosseum";
-  if (/\bdiscover\b/.test(normalized)) return "discover";
-  if (/\baudit\b/.test(normalized)) return "audit";
-  if (/\bdocument_review\b/.test(normalized)) return "document_review";
-  if (/\breview\b/.test(normalized)) return "review";
-  if (/\bswe_light\b/.test(normalized)) return "swe_light";
-  if (/\bswe\b/.test(normalized)) return "swe";
-  return heuristicClassifyTeamwork(fallbackTask);
+  const mode = earliestModeMatch(output, [
+    { mode: "colosseum" as const, pattern: /\bcolosseum\b/ },
+    { mode: "discover" as const, pattern: /\bdiscover\b/ },
+    { mode: "audit" as const, pattern: /\baudit\b/ },
+    { mode: "document_review" as const, pattern: /\bdocument_review\b/ },
+    { mode: "review" as const, pattern: /\breview\b/ },
+    { mode: "swe_light" as const, pattern: /\bswe_light\b/ },
+    { mode: "swe" as const, pattern: /\bswe\b/ },
+  ]);
+  return mode ?? heuristicClassifyTeamwork(fallbackTask);
 }
 
 export type SwarmMode = "auto" | "fanout" | "pipeline";
@@ -507,10 +543,12 @@ export function parseSwarmClassifierDecision(
   output: string,
   fallbackTask: string,
 ): ResolvedSwarmMode {
-  const normalized = output.trim().toLowerCase();
-  if (normalized.includes("pipeline")) return "pipeline";
-  if (normalized.includes("fanout") || normalized.includes("simple")) return "fanout";
-  return heuristicClassifySwarm(fallbackTask);
+  const mode = earliestModeMatch(output, [
+    { mode: "pipeline" as const, pattern: /\bpipeline\b/ },
+    { mode: "fanout" as const, pattern: /\b(?:fanout|fan-out)\b/ },
+    { mode: "fanout" as const, pattern: /\bsimple\b/ },
+  ]);
+  return mode ?? heuristicClassifySwarm(fallbackTask);
 }
 
 export function parseSwarmSlices(output: string, count: number, task: string): string[] {

@@ -12,10 +12,12 @@ import {
   type TeamworkMode,
 } from "./parser.js";
 import {
+  raceWithTimeout,
   runIsolatedWorker,
   throwIfAborted,
   type BoostSessionClient,
 } from "./pipeline.js";
+import { escapePromptTags } from "./prompts.js";
 
 export interface TeamworkPipelineOptions {
   sessionID: string;
@@ -27,6 +29,7 @@ export interface TeamworkPipelineOptions {
   scopingContext?: string;
   storage?: PluginStorage;
   modelOverride?: ModelRef;
+  timeoutMs?: number;
   onProgress?: (status: string) => void | Promise<void>;
   signal?: AbortSignal;
 }
@@ -45,14 +48,16 @@ export function buildTeamworkClassifyPrompt(task: string): string {
   return [
     "Classify the following software engineering task into exactly one Teamwork mode:",
     "- `swe`: implementing features, fixing bugs, refactoring, or modifying code with QA/review gates.",
+    "- `swe_light`: a single implementer pass plus one light reviewer gate (fast, low-risk changes).",
+    "- `document_review`: reviewing a document/spec (not code) for contradictions and unverified claims.",
     "- `review`: pure code/document/architecture review or critique WITHOUT modifying source files.",
     "- `audit`: deep forensic & victory audit of a document, spec, or codebase claims WITHOUT modifying files.",
     "- `discover`: open-ended exploration, hypothesis testing, and knowledge curation (duo discovery).",
     "- `colosseum`: comparing competing designs, approaches, or architectures with a Judge.",
     "",
-    "Reply with ONLY one word: `swe`, `review`, `audit`, `discover`, or `colosseum`.",
+    "Reply with ONLY one word: `swe`, `swe_light`, `review`, `document_review`, `audit`, `discover`, or `colosseum`.",
     "",
-    `<task>\n${task}\n</task>`,
+    `<task>\n${escapePromptTags(task)}\n</task>`,
   ].join("\n");
 }
 
@@ -70,7 +75,7 @@ export function buildTeamworkImplementerPrompt(
 - **implementer**: Code modification — implement changes cleanly and verify correctness.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
@@ -95,11 +100,11 @@ export function buildTeamworkReviewerPrompt(
 - **reviewer**: Objective review — assess work quality, verify claims against the actual workspace, and issue a verdict.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 <implementer_handoff>
-${implementerReport}
+${escapePromptTags(implementerReport)}
 </implementer_handoff>
 
 ## Rules
@@ -121,11 +126,11 @@ export function buildTeamworkCriticPrompt(
 - **critic**: Adversarial challenge — stress-test assumptions, find failure modes, edge cases, and propose counter-examples.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 <subject_report>
-${subjectReport}
+${escapePromptTags(subjectReport)}
 </subject_report>
 
 ## Rules
@@ -148,26 +153,26 @@ export function buildTeamworkQaPrompt(
 ): string {
   const ledgerBlock =
     openIssuesLedger && openIssuesLedger.length > 0
-      ? `\n\n<cumulative_open_issues_ledger>\n${openIssuesLedger.join("\n")}\n</cumulative_open_issues_ledger>`
+      ? `\n\n<cumulative_open_issues_ledger>\n${escapePromptTags(openIssuesLedger.join("\n"))}\n</cumulative_open_issues_ledger>`
       : "";
 
   return `You are a Teamwork agent with role: **qa** (QA Fix Round #${round}).
 - **qa**: Quality assurance — fix defects only, no unrelated feature work.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}${ledgerBlock}
 
 <implementer_handoff>
-${implementerReport}
+${escapePromptTags(implementerReport)}
 </implementer_handoff>
 
 <reviewer_findings>
-${reviewerReport}
+${escapePromptTags(reviewerReport)}
 </reviewer_findings>
 
 <critic_findings>
-${criticReport}
+${escapePromptTags(criticReport)}
 </critic_findings>
 
 ## Rules
@@ -191,7 +196,7 @@ export function buildTeamworkReviewTrackPrompt(
 - **${role}**: ${roleDesc}
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
@@ -210,15 +215,15 @@ export function buildTeamworkSynthesizerPrompt(
 Aggregate the independent Reviewer and Critic reports into an authoritative Executive Summary + consolidated technical review.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 <reviewer_report>
-${reviewerReport}
+${escapePromptTags(reviewerReport)}
 </reviewer_report>
 
 <critic_report>
-${criticReport}
+${escapePromptTags(criticReport)}
 </critic_report>
 
 ## Instructions
@@ -246,7 +251,7 @@ export function buildTeamworkColosseumWorkerPrompt(
 Design and justify the strongest possible solution to the task below.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ## Design Lens
@@ -263,14 +268,14 @@ export function buildTeamworkColosseumVerifierPrompt(
   contextBlocks?: string,
 ): string {
   const formatted = proposals
-    .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
+    .map((p) => `<proposal name="${p.label}">\n${escapePromptTags(p.report)}\n</proposal>`)
     .join("\n\n");
 
   return `You are the **Teamwork Colosseum Verifier** (independent empirical fact-checker).
 Verify the factual claims, referenced files/APIs, constraints, and feasibility of each contender's proposal before the Judge scores them.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ${formatted}
@@ -288,17 +293,17 @@ export function buildTeamworkJudgePrompt(
   verifierReport?: string,
 ): string {
   const formatted = proposals
-    .map((p) => `<proposal name="${p.label}">\n${p.report}\n</proposal>`)
+    .map((p) => `<proposal name="${p.label}">\n${escapePromptTags(p.report)}\n</proposal>`)
     .join("\n\n");
   const verifierBlock = verifierReport?.trim()
-    ? `\n\n<independent_verifier_report>\n${verifierReport.trim()}\n</independent_verifier_report>`
+    ? `\n\n<independent_verifier_report>\n${escapePromptTags(verifierReport.trim())}\n</independent_verifier_report>`
     : "";
 
   return `You are the **Teamwork Colosseum Judge**.
 Evaluate the competing proposals below against <original_task> and select the winning approach (or synthesize a superior hybrid).
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ${formatted}${verifierBlock}
@@ -323,7 +328,7 @@ export function buildTeamworkDiscoveryWorkerPrompt(
 - **${role}**: ${roleDesc}
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
@@ -342,15 +347,15 @@ export function buildTeamworkKnowledgeCuratorPrompt(
 Consolidate the Explorer and Empirical Challenger findings into a clear, evidence-backed knowledge brief.
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 <explorer_report>
-${explorerReport}
+${escapePromptTags(explorerReport)}
 </explorer_report>
 
 <empirical_challenger_report>
-${challengerReport}
+${escapePromptTags(challengerReport)}
 </empirical_challenger_report>
 
 ## Instructions
@@ -372,7 +377,7 @@ export function buildTeamworkAuditWorkerPrompt(
 - **${role}**: ${roleDesc}
 
 <original_task>
-${task}
+${escapePromptTags(task)}
 </original_task>${renderContextBlocks(contextBlocks)}
 
 ## Rules
@@ -386,6 +391,8 @@ async function resolveTeamworkMode(
   sessionID: string,
   task: string,
   requestedMode: TeamworkMode,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<ResolvedTeamworkMode> {
   if (
     requestedMode === "swe" ||
@@ -400,17 +407,21 @@ async function resolveTeamworkMode(
   }
 
   try {
-    const res = await sessionClient.generate({
-      sessionID,
-      prompt: buildTeamworkClassifyPrompt(task),
-    });
+    const res = await raceWithTimeout(
+      sessionClient.generate({
+        sessionID,
+        prompt: buildTeamworkClassifyPrompt(task),
+      }),
+      { signal, timeoutMs, label: "Teamwork mode classification" },
+    );
     return parseTeamworkClassifierDecision(res.text, task);
   } catch {
+    if (signal?.aborted) throw new Error("Teamwork pipeline aborted.");
     return heuristicClassifyTeamwork(task);
   }
 }
 
-async function settleWorkerPair<T extends { sessionID: string }>(
+async function settleWorkerPair<T extends { sessionID: string; text: string }>(
   first: Promise<T>,
   second: Promise<T>,
   childSessionIDs: string[],
@@ -418,9 +429,23 @@ async function settleWorkerPair<T extends { sessionID: string }>(
   const [r1, r2] = await Promise.allSettled([first, second]);
   if (r1.status === "fulfilled") childSessionIDs.push(r1.value.sessionID);
   if (r2.status === "fulfilled") childSessionIDs.push(r2.value.sessionID);
-  if (r1.status === "rejected") throw r1.reason;
-  if (r2.status === "rejected") throw r2.reason;
-  return [r1.value, r2.value];
+  if (r1.status === "rejected" && r2.status === "rejected") {
+    const e1 = r1.reason instanceof Error ? r1.reason.message : String(r1.reason);
+    const e2 = r2.reason instanceof Error ? r2.reason.message : String(r2.reason);
+    throw new Error(`Both paired workers failed: ${e1}; ${e2}`);
+  }
+  // Tolerate a single failure (like Review/Colosseum tracks): synthesize a
+  // failure placeholder so gates/synthesizers proceed with the surviving
+  // report plus an explicit failure note instead of discarding everything.
+  const fallback = (reason: unknown): T =>
+    ({
+      sessionID: "",
+      text: `[Worker failed: ${reason instanceof Error ? reason.message : String(reason)}]`,
+    }) as T;
+  return [
+    r1.status === "fulfilled" ? r1.value : fallback(r1.reason),
+    r2.status === "fulfilled" ? r2.value : fallback(r2.reason),
+  ];
 }
 
 export async function runTeamworkPipeline(
@@ -437,6 +462,7 @@ export async function runTeamworkPipeline(
     scopingContext,
     storage,
     modelOverride,
+    timeoutMs,
     onProgress,
     signal,
   } = options;
@@ -452,10 +478,10 @@ export async function runTeamworkPipeline(
 
   const contextParts: string[] = [];
   if (effectiveContext) {
-    contextParts.push(`<additional_context>\n${effectiveContext}\n</additional_context>`);
+    contextParts.push(`<additional_context>\n${escapePromptTags(effectiveContext)}\n</additional_context>`);
   }
   if (scopingContext?.trim()) {
-    contextParts.push(`<scoping_context>\n${scopingContext.trim()}\n</scoping_context>`);
+    contextParts.push(`<scoping_context>\n${escapePromptTags(scopingContext.trim())}\n</scoping_context>`);
   }
   const contextBlocks = contextParts.length > 0 ? contextParts.join("\n\n") : undefined;
   const task = rawTask;
@@ -481,7 +507,7 @@ export async function runTeamworkPipeline(
     }
   };
 
-  const clampedMaxQaRounds = Math.max(0, Math.min(3, Math.floor(maxQaRounds)));
+  const clampedMaxQaRounds = Number.isFinite(maxQaRounds) ? Math.max(0, Math.min(3, Math.floor(maxQaRounds))) : 1;
   const childSessionIDs: string[] = [];
 
   throwIfAborted(signal, "Teamwork pipeline");
@@ -491,6 +517,8 @@ export async function runTeamworkPipeline(
     sessionID,
     rawTask,
     requestedMode,
+    signal,
+    timeoutMs,
   );
   throwIfAborted(signal, "Teamwork pipeline");
   await persist(mode, "running", [{ name: "track_selected", status: "done" }]);
@@ -505,6 +533,9 @@ export async function runTeamworkPipeline(
         buildTeamworkImplementerPrompt(task, contextBlocks),
         modelOverride,
         signal,
+        undefined,
+        undefined,
+        { timeoutMs },
       );
       childSessionIDs.push(implRes.sessionID);
       await onProgress?.("Teamwork SWE Light: Dispatching Gate Reviewer...");
@@ -517,12 +548,12 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(revRes.sessionID);
       const revDecision = parseVerificationDecision(revRes.text);
       const gateVerdict = revDecision.passed ? "PASS" : "FAIL";
-      await persist(mode, "completed", [
+      await persist(mode, revDecision.passed ? "completed" : "failed", [
         { name: "track_selected", status: "done" },
         { name: "implement", status: "done" },
         { name: "review_gate", status: revDecision.passed ? "done" : "failed" },
@@ -559,7 +590,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(docRes.sessionID);
       await persist(mode, "completed", [
@@ -591,7 +622,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -602,7 +633,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         childSessionIDs,
       );
@@ -624,7 +655,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(curatorRes.sessionID);
 
@@ -659,7 +690,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -670,7 +701,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         childSessionIDs,
       );
@@ -697,7 +728,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(synthRes.sessionID);
 
@@ -737,7 +768,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -748,7 +779,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
       ]);
       throwIfAborted(signal, "Teamwork pipeline");
@@ -798,7 +829,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(synthRes.sessionID);
 
@@ -826,7 +857,7 @@ export async function runTeamworkPipeline(
     }
 
     if (mode === "colosseum") {
-      const contenderCount = Math.max(2, Math.min(5, Math.floor(workers)));
+      const contenderCount = Number.isFinite(workers) ? Math.max(2, Math.min(5, Math.floor(workers))) : 2;
       await onProgress?.(
         `Teamwork Colosseum: Dispatching ${contenderCount} competing contenders in parallel...`,
       );
@@ -847,7 +878,7 @@ export async function runTeamworkPipeline(
             signal,
             undefined,
             undefined,
-            { readOnly: true },
+            { readOnly: true, timeoutMs },
           ),
         ),
       );
@@ -886,7 +917,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(verifierRes.sessionID);
 
@@ -900,7 +931,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true },
+        { readOnly: true, timeoutMs },
       );
       childSessionIDs.push(judgeRes.sessionID);
 
@@ -930,6 +961,9 @@ export async function runTeamworkPipeline(
       buildTeamworkImplementerPrompt(task, contextBlocks),
       modelOverride,
       signal,
+      undefined,
+      undefined,
+      { timeoutMs },
     );
     childSessionIDs.push(implRes.sessionID);
 
@@ -954,7 +988,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -965,7 +999,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true },
+          { readOnly: true, timeoutMs },
         ),
         childSessionIDs,
       );
@@ -1010,6 +1044,9 @@ export async function runTeamworkPipeline(
           ),
           modelOverride,
           signal,
+          undefined,
+          undefined,
+          { timeoutMs },
         );
         childSessionIDs.push(qaRes.sessionID);
         currentReport = qaRes.text;

@@ -451,7 +451,7 @@ describe("runTeamworkPipeline", () => {
     expect(res.childSessionIDs).toHaveLength(3);
   });
 
-  test("settles sibling workers before rejecting on failure in discover, audit, and swe gate", async () => {
+  test("settles sibling workers and degrades gracefully on single failure in discover, audit, and swe gate", async () => {
     for (const mode of ["discover", "audit", "swe"] as const) {
       let counter = 0;
       let siblingSettled = false;
@@ -480,14 +480,17 @@ describe("runTeamworkPipeline", () => {
         },
       };
 
-      await expect(
-        runTeamworkPipeline(fakeClient, {
-          sessionID: `parent-${mode}-settle`,
-          task: `Run ${mode}`,
-          mode,
-        }),
-      ).rejects.toThrow(`${mode} primary failed`);
-
+      const result = await runTeamworkPipeline(fakeClient, {
+        sessionID: `parent-${mode}-settle`,
+        task: `Run ${mode}`,
+        mode,
+      });
+      // Single paired-worker failure no longer discards the surviving
+      // sibling report: discover/audit synthesize from what remains, and
+      // the SWE gate reports FAIL instead of throwing.
+      if (mode === "swe") {
+        expect(result.gateVerdict).toBe("FAIL");
+      }
       expect(siblingSettled).toBe(true);
     }
   });

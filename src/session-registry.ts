@@ -12,6 +12,8 @@ export const READ_ONLY_STRIPPED_TOOLS = [
   "delete_file",
   "create_file",
   "move_file",
+  "mkdir",
+  "rm",
   "bash",
   "shell",
   "sh",
@@ -22,15 +24,32 @@ export const READ_ONLY_STRIPPED_TOOLS = [
   "teamwork",
   "swarm",
   "swarm_spawn",
+  "swarm_kill",
+  "swarm_model",
+  "swarm_channel",
+  "swarm_title",
+  "orchestra_cancel",
+  "subagent",
+  "task",
 ] as const;
 
 const READ_ONLY_BLOCKED_SET = new Set<string>(READ_ONLY_STRIPPED_TOOLS);
 const READ_ONLY_BLOCKED_PATTERN =
-  /(?:^|_)(?:write|edit|patch|delete|remove|create_file|move_file|bash|shell|exec|terminal|run_command)(?:$|_)/i;
+  /(?:^|_)(?:write|edit|patch|delete|remove|create_file|move_file|bash|shell|exec|terminal|run_command|apply_patch|mkdir|rm|touch)(?:$|_)/i;
+
+/** Normalizes camelCase / kebab-case / spaced tool names for matching, e.g. `WriteFile` -> `write_file`. */
+export function normalizeToolName(toolName: string): string {
+  return toolName
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .replace(/[\s-]+/g, "_")
+    .toLowerCase();
+}
 
 export function isReadOnlyBlockedTool(toolName: string): boolean {
-  const lower = toolName.toLowerCase();
-  return READ_ONLY_BLOCKED_SET.has(lower) || READ_ONLY_BLOCKED_PATTERN.test(lower);
+  const normalized = normalizeToolName(toolName);
+  return READ_ONLY_BLOCKED_SET.has(normalized) || READ_ONLY_BLOCKED_PATTERN.test(normalized);
 }
 
 export interface SwarmWorkerMeta {
@@ -68,14 +87,38 @@ const DEFAULT_COORDINATOR_MAX_INJECTIONS: Record<CoordinatorRole, number> = {
   teamwork: 8,
 };
 
-const readOnlySessions = new Set<string>();
+const readOnlySessions = new Map<string, number>();
 const swarmWorkerSessions = new Map<string, SwarmWorkerMeta>();
 const coordinatorSessions = new Map<string, CoordinatorSessionMeta>();
 const idleInFlight = new Set<string>();
-const workerTurnLimits = new Map<string, { count: number; maxTurns: number }>();
-const explorationBudgets = new Map<string, { count: number; maxCalls: number }>();
-const generatorInvocations = new Map<string, { count: number; maxInvocations: number }>();
+const workerTurnLimits = new Map<string, { count: number; maxTurns: number; refs: number }>();
+const explorationBudgets = new Map<string, { count: number; maxCalls: number; refs: number; warned80: boolean }>();
+const generatorInvocations = new Map<string, { count: number; maxInvocations: number; refs: number }>();
 const pendingRuns = new Map<string, Set<string>>();
+const boardOwners = new Map<string, Set<string>>();
+
+export function registerBoardOwner(boardId: string, sessionID: string): void {
+  let owners = boardOwners.get(boardId);
+  if (!owners) {
+    owners = new Set<string>();
+    boardOwners.set(boardId, owners);
+  }
+  owners.add(sessionID);
+}
+
+export function isBoardOwnerSession(boardId: string, sessionID: string | undefined): boolean {
+  if (!sessionID) return false;
+  return boardOwners.get(boardId)?.has(sessionID) ?? false;
+}
+
+export function boardHasOwner(boardId: string): boolean {
+  return (boardOwners.get(boardId)?.size ?? 0) > 0;
+}
+
+export function clearBoardOwners(boardId?: string): void {
+  if (boardId === undefined) boardOwners.clear();
+  else boardOwners.delete(boardId);
+}
 
 export const WAIT_FOR_ORCHESTRA =
   "Wait for Orchestra's completion turn. Do not solve, investigate, edit, test, dispatch more agents, or give a preliminary answer. End this turn silently. Keep worker handoffs and verification internal.";
@@ -104,12 +147,21 @@ export function isExplorationTool(toolName: string): boolean {
 
 export function registerExplorationBudget(sessionID: string, maxCalls: number): void {
   if (maxCalls > 0) {
-    explorationBudgets.set(sessionID, { count: 0, maxCalls });
+    const existing = explorationBudgets.get(sessionID);
+    if (existing) {
+      existing.refs += 1;
+      existing.maxCalls = Math.max(existing.maxCalls, maxCalls);
+      return;
+    }
+    explorationBudgets.set(sessionID, { count: 0, maxCalls, refs: 1, warned80: false });
   }
 }
 
 export function unregisterExplorationBudget(sessionID: string): void {
-  explorationBudgets.delete(sessionID);
+  const entry = explorationBudgets.get(sessionID);
+  if (!entry) return;
+  entry.refs -= 1;
+  if (entry.refs <= 0) explorationBudgets.delete(sessionID);
 }
 
 export function recordExplorationCall(sessionID: string): {
@@ -132,22 +184,40 @@ export function registerMaxGeneratorInvocations(
   maxInvocations: number,
 ): void {
   if (maxInvocations > 0) {
-    generatorInvocations.set(sessionID, { count: 0, maxInvocations });
+    const existing = generatorInvocations.get(sessionID);
+    if (existing) {
+      existing.refs += 1;
+      existing.maxInvocations = Math.max(existing.maxInvocations, maxInvocations);
+      return;
+    }
+    generatorInvocations.set(sessionID, { count: 0, maxInvocations, refs: 1 });
   }
 }
 
 export function unregisterMaxGeneratorInvocations(sessionID: string): void {
-  generatorInvocations.delete(sessionID);
+  const entry = generatorInvocations.get(sessionID);
+  if (!entry) return;
+  entry.refs -= 1;
+  if (entry.refs <= 0) generatorInvocations.delete(sessionID);
 }
 
 export function registerWorkerTurnLimit(sessionID: string, maxTurns: number): void {
   if (maxTurns > 0) {
-    workerTurnLimits.set(sessionID, { count: 0, maxTurns });
+    const existing = workerTurnLimits.get(sessionID);
+    if (existing) {
+      existing.refs += 1;
+      existing.maxTurns = Math.max(existing.maxTurns, maxTurns);
+      return;
+    }
+    workerTurnLimits.set(sessionID, { count: 0, maxTurns, refs: 1 });
   }
 }
 
 export function unregisterWorkerTurnLimit(sessionID: string): void {
-  workerTurnLimits.delete(sessionID);
+  const entry = workerTurnLimits.get(sessionID);
+  if (!entry) return;
+  entry.refs -= 1;
+  if (entry.refs <= 0) workerTurnLimits.delete(sessionID);
 }
 
 export function recordWorkerTurn(sessionID: string): {
@@ -233,11 +303,14 @@ export function clearCoordinatorOnIdle(
 }
 
 export function registerReadOnlySession(sessionID: string): void {
-  readOnlySessions.add(sessionID);
+  readOnlySessions.set(sessionID, (readOnlySessions.get(sessionID) ?? 0) + 1);
 }
 
 export function unregisterReadOnlySession(sessionID: string): void {
-  readOnlySessions.delete(sessionID);
+  const refs = readOnlySessions.get(sessionID);
+  if (refs === undefined) return;
+  if (refs <= 1) readOnlySessions.delete(sessionID);
+  else readOnlySessions.set(sessionID, refs - 1);
 }
 
 export function isReadOnlySession(sessionID: string): boolean {
@@ -257,6 +330,7 @@ export function resetSessionRegistry(): void {
   workerTurnLimits.clear();
   explorationBudgets.clear();
   generatorInvocations.clear();
+  boardOwners.clear();
 }
 
 export function registerSwarmWorkerSession(
@@ -336,8 +410,7 @@ function stripMutatingAndDelegationTools(
 ): void {
   for (const name of Object.keys(tools)) {
     if (keep?.has(name)) continue;
-    const lower = name.toLowerCase();
-    if (isReadOnlyBlockedTool(name) || lower === "subagent" || lower === "task") {
+    if (isReadOnlyBlockedTool(name)) {
       delete tools[name];
     }
   }
@@ -368,11 +441,7 @@ export async function applyContextHook(
     return;
   }
   if (readOnlySessions.has(event.sessionID)) {
-    for (const toolName of Object.keys(event.tools)) {
-      if (isReadOnlyBlockedTool(toolName)) {
-        delete event.tools[toolName];
-      }
-    }
+    stripMutatingAndDelegationTools(event.tools);
   }
 
   const genEntry = generatorInvocations.get(event.sessionID);
@@ -388,7 +457,12 @@ export async function applyContextHook(
   }
 
   const expEntry = explorationBudgets.get(event.sessionID);
-  if (expEntry && expEntry.count >= Math.floor(expEntry.maxCalls * 0.8)) {
+  if (
+    expEntry &&
+    !expEntry.warned80 &&
+    expEntry.count >= Math.floor(expEntry.maxCalls * 0.8)
+  ) {
+    expEntry.warned80 = true;
     event.system.push({
       type: "text",
       text: `[Orchestra Exploration Budget] You have used ${expEntry.count}/${expEntry.maxCalls} exploration calls. Synthesize your findings and proceed to implementation or final handoff.`,

@@ -22,7 +22,12 @@ Model-agnostic OpenCode V2 (`@opencode/plugin`) plugin implementing `/boost`, `/
 - `src/context.ts` — prior-turn conversation context extraction (dropping active orchestrator prompts) and `hasReportUnresolvedGaps()` gap detection (`Fatal Functional Bug`, `Shallow Verification`, `Critical`/`Blocking`, `VERDICT: FAIL`, `Remaining Questions & Gaps`).
 - `src/session-registry.ts` — runtime session state & hooks: read-only tool stripping (including shell tools) via `session.hook("context")`, bounded coordinator role reminders, and Swarm worker read-cursor / `experimental.idle` park-guard.
 - `src/parser.ts` — CLI flag parsers, `provider/model` parser, assistant message extractor, slice/verdict parsers, and `heuristicClassifyTeamwork`.
-- `src/prompts.ts` — model-agnostic prompt templates for `/boost`.
+- `src/prompts.ts` — model-agnostic prompt templates for `/boost` (plus `escapePromptTags()` delimiter neutralization shared by teamwork/swarm/verify prompts).
+- `src/dispatch.ts` — background dispatch, run registry (capped retention), and verified/blocked completion messages.
+- `src/verify.ts` — independent evidence verification (`verifyReportAutomatically`) with abort/timeout racing.
+- `src/swarm-control.ts` — dynamic `swarm_spawn` control plane (roster reservation, worktree rollback, `@mention` wakeups).
+- `src/skills.ts` — Orchestra skill definitions registered via `skill.transform`.
+- `src/tui.ts` — TUI sidebar plugin (`./tui` export) showing live Boost/Teamwork/Swarm workers.
 - `dist/` — generated JS/declarations from `src/` (`tsc`); published entrypoint (`package.json` `main`/`exports` → `dist/index.js`) and only file included in the npm package (`files: ["dist"]`).
 - `docs/` — architecture, configuration, and reverse-engineering notes (`docs/README.md`).
 
@@ -36,5 +41,5 @@ Model-agnostic OpenCode V2 (`@opencode/plugin`) plugin implementing `/boost`, `/
 
 ## Tests
 
-- `tests/` (`boost.test.ts`, `teamwork.test.ts`, `swarm.test.ts`, `reliability.test.ts`, `parity.test.ts`) uses `bun:test` with in-memory `BoostSessionClient` and `PluginStorage` fakes (no network, no sleeps, no shared mutable state across tests).
+- `tests/` (`boost.test.ts`, `teamwork.test.ts`, `swarm.test.ts`, `reliability.test.ts`, `parity.test.ts`, `dispatch.test.ts`, `tui.test.ts`, `v2-contracts.test.ts`, `security-fixes.test.ts`) uses `bun:test` with in-memory `BoostSessionClient` and `PluginStorage` fakes (no network, no sleeps, no shared mutable state across tests).
 - Run `bun run typecheck && bun run build && bun test` after every code change.

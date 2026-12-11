@@ -39,8 +39,11 @@ import {
   applyContextHook,
   applyIdleParkGuardHook,
   clearCoordinatorOnIdle,
+  boardHasOwner,
   getSwarmWorkerMeta,
   hasPendingRun,
+  isBoardOwnerSession,
+  isCoordinatorSession,
   isExplorationTool,
   isReadOnlyBlockedTool,
   isReadOnlySession,
@@ -62,6 +65,7 @@ interface PluginConfig {
   teamworkWorkers?: number;
   swarmDefaultMode?: SwarmMode;
   swarmWorkers?: number;
+  workerTimeoutMs?: number;
   model?: string;
 }
 
@@ -88,6 +92,7 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
   teamworkWorkers: number;
   swarmDefaultMode: SwarmMode;
   swarmWorkers: number;
+  workerTimeoutMs: number;
   modelOverride?: ModelRef;
 } {
   const cfg = (options ?? {}) as PluginConfig;
@@ -119,6 +124,7 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
     teamworkWorkers: clampInt(cfg.teamworkWorkers, 2, 5, 2),
     swarmDefaultMode,
     swarmWorkers: clampInt(cfg.swarmWorkers, 2, 6, 3),
+    workerTimeoutMs: clampInt(cfg.workerTimeoutMs, 1000, 60 * 60 * 1000, 10 * 60 * 1000),
     modelOverride: parseModelRef(cfg.model),
   };
 }
@@ -229,6 +235,89 @@ export default Plugin.define({
     const formatModelSpec = (ref: ModelRef | undefined): string | undefined =>
       ref ? `${ref.providerID}/${ref.id}` : undefined;
 
+    // --- Board/control caller authorization (C3) ---
+    // Identity is derived from the host-provided caller session, never from
+    // LLM-supplied `author`/`workerId` arguments. Hosts that provide no
+    // sessionID in tool context fall back to legacy behavior (documented
+    // compatibility path); with a sessionID, unknown callers on known
+    // boards are rejected.
+    type BoardCaller =
+      | { kind: "coordinator" }
+      | { kind: "worker"; name: string }
+      | { kind: "legacy" };
+
+    const normalizeCallerName = (value: string): string =>
+      value.trim().replace(/^@+/, "").toLowerCase();
+
+    const resolveBoardCaller = (
+      boardId: string,
+      sessionID: string | undefined,
+    ): BoardCaller | undefined => {
+      if (!sessionID) return { kind: "legacy" };
+      const meta = getSwarmWorkerMeta(sessionID);
+      if (meta) {
+        return meta.boardId === boardId
+          ? { kind: "worker", name: meta.workerId }
+          : undefined;
+      }
+      const member = swarmControl.findMemberBySession(boardId, sessionID);
+      if (member) return { kind: "worker", name: member.name };
+      if (isBoardOwnerSession(boardId, sessionID) || isCoordinatorSession(sessionID)) {
+        return { kind: "coordinator" };
+      }
+      if (boardHasOwner(boardId)) return undefined;
+      return { kind: "legacy" };
+    };
+
+    const authorizeBoardPost = (
+      boardId: string,
+      sessionID: string | undefined,
+      claimedAuthor: string,
+    ): { author: string } | { error: string } => {
+      const caller = resolveBoardCaller(boardId, sessionID);
+      if (!caller) {
+        return {
+          error: `Blocked: session "${sessionID}" is not a member of board "${boardId}" and cannot post as "${claimedAuthor}".`,
+        };
+      }
+      if (caller.kind === "worker") {
+        if (normalizeCallerName(claimedAuthor) !== normalizeCallerName(caller.name)) {
+          return {
+            error: `Blocked: caller session is worker "${caller.name}"; author "${claimedAuthor}" does not match (impersonation rejected).`,
+          };
+        }
+        return { author: caller.name };
+      }
+      if (caller.kind === "coordinator") {
+        if (normalizeCallerName(claimedAuthor) !== "coordinator") {
+          return {
+            error: `Blocked: coordinator caller may only post as "coordinator", not "${claimedAuthor}".`,
+          };
+        }
+        return { author: "coordinator" };
+      }
+      return { author: claimedAuthor };
+    };
+
+    const authorizeControl = (
+      boardId: string,
+      sessionID: string | undefined,
+    ): { error: string } | undefined => {
+      if (!sessionID) return undefined;
+      const caller = resolveBoardCaller(boardId, sessionID);
+      if (caller?.kind === "worker") {
+        return {
+          error: `Blocked: worker "${caller.name}" cannot perform coordinator control operations on board "${boardId}".`,
+        };
+      }
+      if (!caller) {
+        return {
+          error: `Blocked: session "${sessionID}" is not the coordinator/owner of board "${boardId}".`,
+        };
+      }
+      return undefined;
+    };
+
     const runVerifier = async (
       sessionID: string,
       task: string,
@@ -242,7 +331,10 @@ export default Plugin.define({
       if (typeof (ctx as any).vcs?.diff === "function") {
         try {
           const raw = await (ctx as any).vcs.diff({});
-          const text = typeof raw === "string" ? raw : JSON.stringify(raw);
+          const text =
+            typeof raw === "string"
+              ? raw.slice(0, 12000)
+              : (JSON.stringify(raw) ?? "").slice(0, 12000);
           if (text && text.trim()) {
             vcsDiff = text.length > 6000 ? `${text.slice(0, 6000)}\n...(diff truncated)` : text;
           }
@@ -257,6 +349,7 @@ export default Plugin.define({
         mode,
         verifierTitle,
         maxVerificationRounds: pluginCfg.maxExtraVerificationRounds + 1,
+        timeoutMs: pluginCfg.workerTimeoutMs,
         signal,
         ...(vcsDiff ? { vcsDiff } : {}),
         ...(modelOverride ? { modelOverride } : {}),
@@ -296,6 +389,7 @@ export default Plugin.define({
             improvementRounds: params.rounds ?? pluginCfg.improvementRounds,
             maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
             modelOverride: params.modelOverride,
+            timeoutMs: pluginCfg.workerTimeoutMs,
             onProgress,
             signal,
           });
@@ -325,6 +419,8 @@ export default Plugin.define({
       additionalContext?: string;
     }): string => {
       let report = "";
+      let gateVerdict: "PASS" | "FAIL" | "N/A" = "N/A";
+      let gateSummary = "";
       return dispatchBackground({
         session: ctx.session,
         sessionID: params.sessionID,
@@ -342,13 +438,24 @@ export default Plugin.define({
             scopingContext: params.scopingContext,
             storage: ctx.storage,
             modelOverride: params.modelOverride,
+            timeoutMs: pluginCfg.workerTimeoutMs,
             onProgress,
             signal,
           });
+          gateVerdict = result.gateVerdict;
+          gateSummary = result.gateSummary;
           report = formatTeamworkOutput(result);
           return report;
         },
-        verify: async () => ({ status: "verified", answer: report }),
+        verify: async () =>
+          gateVerdict === "FAIL"
+            ? {
+                status: "blocked",
+                detail:
+                  gateSummary ||
+                  "Teamwork gate failed (FAIL); no verified answer. See the gate summary in the run report.",
+              }
+            : { status: "verified", answer: report },
       });
     };
 
@@ -379,14 +486,15 @@ export default Plugin.define({
             storage: ctx.storage,
             worktree: ctx.worktree,
             modelOverride: params.modelOverride,
+            timeoutMs: pluginCfg.workerTimeoutMs,
             onProgress,
             signal,
           });
           report = formatSwarmOutput(result);
           return report;
         },
-        verify: (_report, signal) =>
-          runVerifier(
+        verify: async (_report, signal) => {
+          const outcome = await runVerifier(
             params.sessionID,
             params.task,
             report,
@@ -394,7 +502,15 @@ export default Plugin.define({
             params.modelOverride,
             undefined,
             signal,
-          ),
+          );
+          if (outcome.status !== "verified") return outcome;
+          // Preserve the original Swarm report (blackboard + preserved
+          // worktree merge notes) alongside the verifier's plain answer.
+          return {
+            status: "verified",
+            answer: `${outcome.answer}\n\n---\n## Original Swarm Report (with blackboard & preserved worktrees)\n${report}`,
+          };
+        },
       });
     };
 
@@ -408,6 +524,10 @@ export default Plugin.define({
         description:
           "Run multi-agent deep reasoning (Layer 0 + adversarial improvement + orchestrator verification) using the active model.",
         execute: async ({ sessionID, prompt, delivery }) => {
+          if (hasPendingRun(sessionID)) {
+            await ctx.session.synthetic({ sessionID, resume: false, text: WAIT_FOR_ORCHESTRA });
+            return;
+          }
           const parsed = parseBoostArgs(prompt.text ?? "");
           const effectiveMode =
             parsed.mode === "auto" ? pluginCfg.defaultMode : parsed.mode;
@@ -444,6 +564,10 @@ export default Plugin.define({
         description:
           "Run role-based Teamwork multi-agent orchestration (SWE Light, Review Track, Audit Track, Duo Discovery, or Colosseum + Verifier + Judge).",
         execute: async ({ sessionID, prompt, delivery }) => {
+          if (hasPendingRun(sessionID)) {
+            await ctx.session.synthetic({ sessionID, resume: false, text: WAIT_FOR_ORCHESTRA });
+            return;
+          }
           const parsed = parseTeamworkArgs(prompt.text ?? "");
           const effectiveMode =
             parsed.mode === "auto"
@@ -495,6 +619,10 @@ export default Plugin.define({
         description:
           "Run parallel Swarm multi-agent orchestration (Swarm Orchestrator fan-out or Pipeline Conductor multi-stage + Blackboard + Synthesizer).",
         execute: async ({ sessionID, prompt, delivery }) => {
+          if (hasPendingRun(sessionID)) {
+            await ctx.session.synthetic({ sessionID, resume: false, text: WAIT_FOR_ORCHESTRA });
+            return;
+          }
           const parsed = parseSwarmArgs(prompt.text ?? "");
           const effectiveMode =
             parsed.mode === "auto" ? pluginCfg.swarmDefaultMode : parsed.mode;
@@ -587,7 +715,7 @@ export default Plugin.define({
             sessionID: context.sessionID,
             task: input.task,
             mode: input.mode ?? pluginCfg.defaultMode,
-            rounds: input.rounds ?? pluginCfg.improvementRounds,
+            rounds: clampInt(input.rounds, 0, 5, pluginCfg.improvementRounds),
             modelOverride,
             additionalContext: input.additionalContext,
             continueSessionID: input.continueSessionID,
@@ -661,8 +789,8 @@ export default Plugin.define({
             sessionID: context.sessionID,
             task: input.task,
             mode: input.mode ?? pluginCfg.teamworkDefaultMode,
-            qaRounds: input.qaRounds ?? pluginCfg.teamworkQaRounds,
-            workers: input.workers ?? pluginCfg.teamworkWorkers,
+            qaRounds: clampInt(input.qaRounds, 0, 3, pluginCfg.teamworkQaRounds),
+            workers: clampInt(input.workers, 2, 5, pluginCfg.teamworkWorkers),
             scopingContext: input.scopingContext,
             modelOverride,
             additionalContext: input.additionalContext,
@@ -728,7 +856,7 @@ export default Plugin.define({
             sessionID: context.sessionID,
             task: input.task,
             mode: input.mode ?? pluginCfg.swarmDefaultMode,
-            workers: input.workers ?? pluginCfg.swarmWorkers,
+            workers: clampInt(input.workers, 2, 6, pluginCfg.swarmWorkers),
             useWorktree: input.useWorktree ?? false,
             modelOverride,
             additionalContext: input.additionalContext,
@@ -769,7 +897,7 @@ export default Plugin.define({
           required: ["boardId", "author", "message"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as {
             boardId: string;
             author: string;
@@ -777,13 +905,16 @@ export default Plugin.define({
             channel?: string;
             message: string;
           };
+          const auth = authorizeBoardPost(input.boardId, context?.sessionID, input.author);
+          if ("error" in auth) return { content: auth.error };
+          const effectiveAuthor = auth.author;
           const post = await postToBoard(ctx.storage, input.boardId, {
-            author: input.author,
+            author: effectiveAuthor,
             to: input.to,
             channel: input.channel,
             message: input.message,
           });
-          advanceSwarmWorkerOnOwnPost(input.boardId, input.author, post.seq);
+          advanceSwarmWorkerOnOwnPost(input.boardId, effectiveAuthor, post.seq);
           const woken = await swarmControl.notifyMentions(input.boardId, post);
           return {
             content: `Posted #${post.seq} to board ${input.boardId}${post.channel ? ` (#${post.channel})` : ""}${woken.length > 0 ? ` (woke: ${woken.map((w) => `@${w}`).join(", ")})` : ""}.`,
@@ -829,7 +960,7 @@ export default Plugin.define({
           required: ["boardId"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as {
             boardId: string;
             workerId?: string;
@@ -849,8 +980,20 @@ export default Plugin.define({
                   input.limit,
                 );
           if (input.workerId && posts.length > 0) {
-            const latestSeq = Math.max(...posts.map((p) => p.seq));
-            markSwarmWorkerRead(input.boardId, input.workerId, latestSeq);
+            const caller = resolveBoardCaller(input.boardId, context?.sessionID);
+            const mayAdvance =
+              caller?.kind === "legacy" ||
+              (caller?.kind === "worker" &&
+                normalizeCallerName(input.workerId) === normalizeCallerName(caller.name));
+            if (caller?.kind === "worker" && !mayAdvance) {
+              return {
+                content: `Blocked: worker "${caller.name}" cannot advance the read cursor of "${input.workerId}".`,
+              };
+            }
+            if (mayAdvance) {
+              const latestSeq = Math.max(...posts.map((p) => p.seq));
+              markSwarmWorkerRead(input.boardId, input.workerId, latestSeq);
+            }
           }
           if (posts.length === 0) {
             return { content: "(no new posts on board)" };
@@ -914,19 +1057,36 @@ export default Plugin.define({
           required: ["boardId", "workerId"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as {
             boardId: string;
             workerId: string;
             afterSeq?: number;
           };
+          const caller = resolveBoardCaller(input.boardId, context?.sessionID);
+          if (!caller) {
+            return {
+              content: `Blocked: session "${context?.sessionID}" is not a member of board "${input.boardId}".`,
+            };
+          }
+          if (
+            caller.kind === "worker" &&
+            normalizeCallerName(input.workerId) !== normalizeCallerName(caller.name)
+          ) {
+            return {
+              content: `Blocked: caller is worker "${caller.name}"; cannot check wait state for "${input.workerId}".`,
+            };
+          }
           const status = await checkPeerWait(
             ctx.storage,
             input.boardId,
             input.workerId,
             input.afterSeq ?? 0,
           );
-          if (status.latestSeq > 0) {
+          if (
+            status.latestSeq > 0 &&
+            (caller.kind === "legacy" || caller.kind === "worker")
+          ) {
             markSwarmWorkerRead(input.boardId, input.workerId, status.latestSeq);
           }
           if (!status.hasUnreadPeerActivity) {
@@ -963,6 +1123,7 @@ export default Plugin.define({
             },
             tasks: {
               type: "array",
+              maxItems: 6,
               items: { type: "string" },
               description: "Optional per-worker slice targets; spawns <name>-1..<name>-k.",
             },
@@ -1010,13 +1171,19 @@ export default Plugin.define({
             forkFrom?: string;
             model?: string;
           };
+          {
+            const ctl = authorizeControl(input.boardId, context.sessionID);
+            // Spawning a brand-new board has no owner yet; authorizeControl
+            // only rejects known workers / non-owners of known boards.
+            if (ctl) return { content: ctl.error };
+          }
           if (input.title) {
             swarmControl.setTitle(input.boardId, input.title);
           }
           const modelOverride = parseModelRef(input.model) ?? pluginCfg.modelOverride;
           const slices: Array<{ name: string; brief: string }> =
             Array.isArray(input.tasks) && input.tasks.length > 0
-              ? input.tasks.map((t, idx) => ({
+              ? input.tasks.slice(0, 6).map((t, idx) => ({
                   name: `${input.name}-${idx + 1}`,
                   brief: `${input.brief}\n\nAssigned slice: ${t}`,
                 }))
@@ -1027,7 +1194,7 @@ export default Plugin.define({
                   }))
                 : [{ name: input.name, brief: input.brief }];
 
-          const spawned = await Promise.all(
+          const settled = await Promise.allSettled(
             slices.map((s) =>
               swarmControl.spawn({
                 parentSessionID: context.sessionID,
@@ -1041,6 +1208,25 @@ export default Plugin.define({
               }),
             ),
           );
+          const spawned: Array<Awaited<ReturnType<typeof swarmControl.spawn>>> = [];
+          const failures: string[] = [];
+          settled.forEach((r, idx) => {
+            if (r.status === "fulfilled") spawned.push(r.value);
+            else
+              failures.push(
+                `${slices[idx].name}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`,
+              );
+          });
+          if (failures.length > 0) {
+            // Roll back any workers spawned by this call so a partial
+            // failure does not leave a half-created shard set behind.
+            for (const m of spawned) {
+              await swarmControl.kill(input.boardId, m.name).catch(() => {});
+            }
+            return {
+              content: `Spawn failed (${failures.length}/${slices.length}): ${failures.join("; ")}`,
+            };
+          }
           return {
             content: spawned
               .map(
@@ -1104,8 +1290,10 @@ export default Plugin.define({
           required: ["boardId", "name"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as { boardId: string; name: string };
+          const ctl = authorizeControl(input.boardId, context?.sessionID);
+          if (ctl) return { content: ctl.error };
           const killed = await swarmControl.kill(input.boardId, input.name);
           return {
             content: killed
@@ -1185,23 +1373,32 @@ export default Plugin.define({
           required: ["boardId", "name", "model"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as {
             boardId: string;
             name: string;
             model: string;
             reason?: string;
           };
+          const ctl = authorizeControl(input.boardId, context?.sessionID);
+          if (ctl) return { content: ctl.error };
           const parsedModel = parseModelRef(input.model);
           if (!parsedModel) {
             return { content: `Invalid model spec "${input.model}". Expected "provider/model".` };
           }
-          const ok = await swarmControl.switchModel(
-            input.boardId,
-            input.name,
-            parsedModel,
-            input.reason,
-          );
+          let ok: boolean;
+          try {
+            ok = await swarmControl.switchModel(
+              input.boardId,
+              input.name,
+              parsedModel,
+              input.reason,
+            );
+          } catch (err) {
+            return {
+              content: err instanceof Error ? err.message : String(err),
+            };
+          }
           return {
             content: ok
               ? `Switched @${input.name} to ${parsedModel.providerID}/${parsedModel.id}.`
@@ -1230,7 +1427,7 @@ export default Plugin.define({
           required: ["boardId", "op"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as {
             boardId: string;
             op: "create" | "list" | "subscribe" | "unsubscribe" | "archive";
@@ -1238,6 +1435,10 @@ export default Plugin.define({
             member?: string;
             topic?: string;
           };
+          if (input.op !== "list") {
+            const ctl = authorizeControl(input.boardId, context?.sessionID);
+            if (ctl) return { content: ctl.error };
+          }
           if (input.op === "list") {
             const channels = await listChannels(ctx.storage, input.boardId);
             if (channels.length === 0) return { content: "(no topic channels; only #main exists)" };
@@ -1292,8 +1493,10 @@ export default Plugin.define({
           required: ["boardId", "title"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as { boardId: string; title: string };
+          const ctl = authorizeControl(input.boardId, context?.sessionID);
+          if (ctl) return { content: ctl.error };
           swarmControl.setTitle(input.boardId, input.title);
           return { content: `Set title for board ${input.boardId}: "${input.title}".` };
         },
@@ -1318,6 +1521,11 @@ export default Plugin.define({
           if (input.runID) {
             const rec = runRegistry.get(input.runID);
             if (!rec) return { content: `Run not found: ${input.runID}` };
+            if (context?.sessionID && rec.sessionID !== context.sessionID) {
+              return {
+                content: `Blocked: run ${input.runID} belongs to a different session.`,
+              };
+            }
             return {
               content: `${rec.runID} [${rec.role}] status=${rec.status} progress="${rec.progress}"`,
             };
@@ -1352,8 +1560,14 @@ export default Plugin.define({
           required: ["runID"],
           additionalProperties: false,
         },
-        execute: async (rawInput) => {
+        execute: async (rawInput, context) => {
           const input = rawInput as { runID: string };
+          const rec = runRegistry.get(input.runID);
+          if (context?.sessionID && rec && rec.sessionID !== context.sessionID) {
+            return {
+              content: `Blocked: run ${input.runID} belongs to a different session and cannot be cancelled by this caller.`,
+            };
+          }
           const cancelled = runRegistry.cancel(input.runID);
           return {
             content: cancelled
@@ -1375,8 +1589,14 @@ export default Plugin.define({
               `[Orchestra Read-Only Guard] Tool "${event.tool}" is blocked in read-only session ${event.sessionID}.`,
             );
           }
+          const normalizedTool = event.tool.trim().toLowerCase();
+          const isBoardHandoffTool =
+            normalizedTool === "swarm_board_post" ||
+            normalizedTool === "swarm_board_read" ||
+            normalizedTool === "swarm_wait_check" ||
+            normalizedTool === "swarm_board_head";
           const turnState = recordWorkerTurn(event.sessionID);
-          if (turnState?.exceeded) {
+          if (turnState?.exceeded && !isBoardHandoffTool) {
             throw new Error(
               `[Orchestra Turn-Limit Guard] Session ${event.sessionID} exceeded maxTurns (${turnState.maxTurns}). Finalize and report now.`,
             );
@@ -1392,6 +1612,8 @@ export default Plugin.define({
         },
       );
       if (toolBeforeReg) registrations.push(toolBeforeReg);
+    } else {
+      console.warn(JSON.stringify({ level: "warn", event: "orchestra.hook_unavailable", hook: "tool.execute.before", detail: "read-only/turn-limit guards disabled on this host" }));
     }
 
     if (typeof (ctx as any).skill?.transform === "function") {
@@ -1401,6 +1623,8 @@ export default Plugin.define({
         }
       });
       if (skillReg) registrations.push(skillReg);
+    } else {
+      console.warn(JSON.stringify({ level: "warn", event: "orchestra.hook_unavailable", hook: "skill.transform", detail: "orchestra skills not registered on this host" }));
     }
 
     if (typeof ctx.session.hook === "function") {
@@ -1448,13 +1672,19 @@ export default Plugin.define({
         }
       });
       if (retryHookReg) registrations.push(retryHookReg);
+    } else {
+      console.warn(JSON.stringify({ level: "warn", event: "orchestra.hook_unavailable", hook: "session.hook", detail: "context/idle/compaction guards disabled on this host" }));
     }
 
     return async () => {
       runRegistry.cancelAll();
-      await swarmControl.killAll().catch(() => {});
+      await swarmControl.killAll().catch((err) => {
+        console.warn(JSON.stringify({ level: "warn", event: "orchestra.cleanup_error", step: "swarmControl.killAll", error: err instanceof Error ? err.message : String(err) }));
+      });
       for (const registration of registrations) {
-        await registration.dispose().catch(() => {});
+        await registration.dispose().catch((err) => {
+          console.warn(JSON.stringify({ level: "warn", event: "orchestra.cleanup_error", step: "registration.dispose", error: err instanceof Error ? err.message : String(err) }));
+        });
       }
       resetSessionRegistry();
     };
