@@ -1,8 +1,29 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import plugin from "../src/index.js";
+import {
+  checkPeerWait,
+  createChannel,
+  detectBoardStalls,
+  getSwarmBoardState,
+  listSwarmTasks,
+  postToBoard,
+  readBoard,
+  setSwarmGoal,
+  upsertSwarmTask,
+  type PluginStorage,
+} from "../src/board.js";
 import { parseSwarmArgs, parseSwarmSlices } from "../src/parser.js";
 import type { BoostSessionClient } from "../src/pipeline.js";
 import { runSwarmPipeline } from "../src/swarm.js";
-import { resetSessionRegistry } from "../src/session-registry.js";
+import { createSwarmControlPlane } from "../src/swarm-control.js";
+import {
+  applyIdleParkGuardHook,
+  getSwarmWorkerMeta,
+  isReadOnlySession,
+  markSwarmWorkerRead,
+  registerSwarmWorkerSession,
+  resetSessionRegistry,
+} from "../src/session-registry.js";
 
 afterEach(() => {
   resetSessionRegistry();
@@ -473,5 +494,383 @@ describe("runSwarmPipeline", () => {
 
     expect(res.worktreesUsed).toBe(0);
     expect(res.blackboard).toContain("_(shared workspace fallback)_");
+  });
+});
+
+function createMemoryStorage(): PluginStorage {
+  const store = new Map<string, unknown>();
+  return {
+    async get(key: string) {
+      const value = store.get(key);
+      return value === undefined ? undefined : structuredClone(value);
+    },
+    async set(key: string, value: unknown) {
+      store.set(key, structuredClone(value));
+    },
+    async remove(key: string) {
+      store.delete(key);
+    },
+  };
+}
+
+describe("Swarm orchestration improvements (tasks, threads, stall detection, shared-workspace safety)", () => {
+  test("shared-workspace Stage 1 workers (useWorktree=false) are read-only, seed structured tasks, and pass board log to Stage 2", async () => {
+    const storage = createMemoryStorage();
+    const workerReadOnlyStates: boolean[] = [];
+    const stage2Prompts: string[] = [];
+    let counter = 0;
+
+    const fakeClient: BoostSessionClient = {
+      async create() {
+        counter++;
+        return { id: `sw-ro-${counter}` };
+      },
+      async prompt(input) {
+        if (input.sessionID === "sw-ro-1" || input.sessionID === "sw-ro-2") {
+          workerReadOnlyStates.push(isReadOnlySession(input.sessionID));
+        }
+        if (input.sessionID === "sw-ro-3" || input.sessionID === "sw-ro-4") {
+          stage2Prompts.push(input.text);
+        }
+        return {};
+      },
+      async wait(input) {
+        if (input.sessionID === "sw-ro-2") {
+          throw new Error("slice-2 boom");
+        }
+      },
+      async context(input) {
+        if (input.sessionID === "sw-ro-5") {
+          return [{ type: "assistant", content: [{ type: "text", text: "Final Synthesis" }] }];
+        }
+        return [{ type: "assistant", content: [{ type: "text", text: `Output ${input.sessionID}` }] }];
+      },
+      async generate(input) {
+        if (input.prompt.includes("Partition")) {
+          return { text: "1. Auth module\n2. Billing module" };
+        }
+        return { text: "pipeline" };
+      },
+    };
+
+    const res = await runSwarmPipeline(fakeClient, {
+      sessionID: "parent-sw-ro",
+      task: "Audit auth and billing",
+      mode: "pipeline",
+      workers: 2,
+      useWorktree: false,
+      storage,
+    });
+
+    expect(workerReadOnlyStates).toEqual([true, true]);
+    const state = await getSwarmBoardState(storage, res.boardId);
+    expect(state?.goal).toBe("Audit auth and billing");
+    expect(state?.tasks).toHaveLength(2);
+    expect(state?.tasks[0]).toMatchObject({ id: "worker-1", status: "done", assignee: "worker-1" });
+    expect(state?.tasks[1]).toMatchObject({ id: "worker-2", status: "failed", assignee: "worker-2" });
+    expect(stage2Prompts).toHaveLength(2);
+    expect(stage2Prompts[0]).toContain("<shared_board_log>");
+    expect(stage2Prompts[1]).toContain("<shared_board_log>");
+  });
+
+  test("board supports replyTo threading, persisted goal/tasks, and detectBoardStalls", async () => {
+    const storage = createMemoryStorage();
+    await setSwarmGoal(storage, "b-stalls", "Ship v2 auth");
+    await upsertSwarmTask(storage, "b-stalls", {
+      id: "t-1",
+      title: "Implement JWT verify",
+      assignee: "backend",
+      status: "in_progress",
+    });
+    const t1Updated = await upsertSwarmTask(storage, "b-stalls", {
+      id: "t-1",
+      status: "done",
+      summary: "Verified with unit tests",
+    });
+    expect(t1Updated.status).toBe("done");
+    expect(t1Updated.summary).toBe("Verified with unit tests");
+
+    const p1 = await postToBoard(storage, "b-stalls", {
+      author: "coordinator",
+      to: "backend",
+      message: "Check token expiry",
+    });
+    const p2 = await postToBoard(storage, "b-stalls", {
+      author: "worker-a",
+      to: "backend",
+      replyTo: p1.seq,
+      message: "@backend please confirm clock skew",
+    });
+    const posts = await readBoard(storage, "b-stalls", 0);
+    expect(posts[1]?.replyTo).toBe(p1.seq);
+    expect(p2.seq).toBe(2);
+
+    const now = 1_000_000;
+    const warnings = await detectBoardStalls(
+      storage,
+      "b-stalls",
+      [
+        { name: "backend", status: "waiting", lastActivityAt: now - 10_000 },
+        { name: "frontend", status: "working", lastActivityAt: now - 200_000 },
+        { name: "qa", status: "failed", lastError: "rate limit" },
+      ],
+      { now, silentThresholdMs: 120_000 },
+    );
+    expect(warnings.map((w) => w.kind).sort()).toEqual([
+      "failed_worker",
+      "silent_worker",
+      "unanswered_mention",
+    ]);
+    expect(warnings.find((w) => w.kind === "unanswered_mention")?.detail).toContain("#2");
+  });
+
+  test("notifyMentions advances lastSeenSeq to prevent duplicate park-guard wakes and setTitle persists goal", async () => {
+    const storage = createMemoryStorage();
+    let count = 0;
+    const synthetics: Array<{ sessionID: string; text: string }> = [];
+    const client: any = {
+      async create() {
+        return { id: `ctl-${++count}` };
+      },
+      async prompt() {},
+      async wait() {},
+      async context() {
+        return [];
+      },
+      async generate() {
+        return { text: "" };
+      },
+      async synthetic(input: { sessionID: string; text: string }) {
+        synthetics.push(input);
+      },
+    };
+    const control = createSwarmControlPlane(client, storage);
+    control.setTitle("b-persist", "Migrate storage layer");
+    const member = await control.spawn({
+      parentSessionID: "coord-1",
+      boardId: "b-persist",
+      name: "alpha",
+      brief: "Audit storage",
+    });
+    // Wait for initial spawn prompt/wait microtask to park worker in waiting
+    await new Promise((r) => setTimeout(r, 10));
+
+    const mentionPost = await postToBoard(storage, "b-persist", {
+      author: "coordinator",
+      to: "alpha",
+      message: "Check edge case",
+    });
+    const woken = await control.notifyMentions("b-persist", mentionPost);
+    expect(woken).toEqual(["alpha"]);
+
+    // Park-guard must NOT double-deliver mentionPost because notifyMentions advanced lastSeenSeq
+    const parkedAgain = await applyIdleParkGuardHook(
+      { sessionID: member.sessionID },
+      storage,
+      client,
+    );
+    expect(parkedAgain).toBe(false);
+
+    // A fresh control plane instance reads persisted goal from storage
+    const freshControl = createSwarmControlPlane(client, storage);
+    const st = await freshControl.status("b-persist");
+    expect(st.title).toBe("Migrate storage layer");
+    await control.killAll();
+  });
+
+  test("swarm_task, swarm_board_status, and swarm_wait_check integrate end-to-end", async () => {
+    const storage = createMemoryStorage();
+    const tools = new Map<string, { execute: (input: any, ctx?: any) => Promise<{ content: string }> }>();
+    let releaseWorker!: () => void;
+    const workerGate = new Promise<void>((resolve) => {
+      releaseWorker = resolve;
+    });
+    const fakeCtx: any = {
+      options: {},
+      location: { directory: "/tmp/proj" },
+      storage,
+      session: {
+        async get() {
+          return { model: { providerID: "test", id: "m1" } };
+        },
+        async create() {
+          return { id: "w-sess-1" };
+        },
+        async prompt() {},
+        async wait() {
+          await workerGate;
+        },
+        async context() {
+          return [];
+        },
+        async generate() {
+          return { text: "" };
+        },
+        async synthetic() {},
+      },
+      command: { async transform() { return { dispose: async () => {} }; } },
+      tool: {
+        async transform(cb: (editor: any) => void) {
+          cb({
+            add(def: { name: string; execute: (input: any, ctx?: any) => Promise<{ content: string }> }) {
+              tools.set(def.name, def);
+            },
+          });
+          return { dispose: async () => { tools.clear(); } };
+        },
+      },
+    };
+
+    const cleanup = await plugin.setup(fakeCtx);
+    try {
+      // Spawn a worker on board "b-e2e"
+      await tools.get("swarm_spawn")!.execute(
+        { boardId: "b-e2e", name: "worker-1", brief: "Analyze routes", title: "API Audit" },
+        { sessionID: "coord-e2e" },
+      );
+
+      // Coordinator creates a task
+      const created = await tools.get("swarm_task")!.execute(
+        { boardId: "b-e2e", op: "create", id: "route-auth", title: "Audit /auth", assignee: "worker-1", status: "in_progress" },
+        { sessionID: "coord-e2e" },
+      );
+      expect(created.content).toContain("Task route-auth [in_progress] (@worker-1)");
+
+      // Worker cannot create tasks, but can update its own task
+      const workerCreateBlocked = await tools.get("swarm_task")!.execute(
+        { boardId: "b-e2e", op: "create", id: "rogue", title: "Rogue" },
+        { sessionID: "w-sess-1" },
+      );
+      expect(workerCreateBlocked.content).toContain("Blocked:");
+
+      const workerUpdated = await tools.get("swarm_task")!.execute(
+        { boardId: "b-e2e", op: "update", id: "route-auth", status: "done", summary: "No issues" },
+        { sessionID: "w-sess-1" },
+      );
+      expect(workerUpdated.content).toContain("Task route-auth [done]");
+
+      // Register worker cursor at seq=1, post seq=2, verify swarm_wait_check defaults afterSeq to lastSeenSeq
+      registerSwarmWorkerSession("w-sess-1", "b-e2e", "worker-1", 1);
+      await tools.get("swarm_board_post")!.execute(
+        { boardId: "b-e2e", author: "coordinator", to: "worker-1", replyTo: 1, message: "Double check rate limits" },
+        { sessionID: "coord-e2e" },
+      );
+      const waitRes = await tools.get("swarm_wait_check")!.execute(
+        { boardId: "b-e2e", workerId: "worker-1" },
+        { sessionID: "w-sess-1" },
+      );
+      expect(waitRes.content).toContain("(replyTo=#1)");
+      expect(waitRes.content).toContain("Double check rate limits");
+      expect(waitRes.content).not.toContain("#1 [@coordinator");
+
+      const statusRes = await tools.get("swarm_board_status")!.execute({ boardId: "b-e2e" });
+      expect(statusRes.content).toContain('title="API Audit"');
+      expect(statusRes.content).toContain("channels=main");
+      expect(statusRes.content).toContain("### Tasks");
+      expect(statusRes.content).toContain("route-auth");
+
+      const tasks = await listSwarmTasks(storage, "b-e2e");
+      expect(tasks).toHaveLength(1);
+
+      // Coordinator update on non-existent task returns not found rather than creating
+      const missingUpdate = await tools.get("swarm_task")!.execute(
+        { boardId: "b-e2e", op: "update", id: "nonexistent-task", status: "done" },
+        { sessionID: "coord-e2e" },
+      );
+      expect(missingUpdate.content).toContain("not found");
+
+      // Worker cannot reassign task to another worker
+      const workerReassignBlocked = await tools.get("swarm_task")!.execute(
+        { boardId: "b-e2e", op: "update", id: "route-auth", assignee: "worker-2" },
+        { sessionID: "w-sess-1" },
+      );
+      expect(workerReassignBlocked.content).toContain("Blocked:");
+    } finally {
+      releaseWorker();
+      await cleanup?.();
+    }
+  });
+
+  test("swarm_spawn worktree fallback enforces read-only, replyTo wakes parent author, and @#channel stalls are detected", async () => {
+    const storage = createMemoryStorage();
+    let count = 0;
+    const synthetics: Array<{ sessionID: string; text: string }> = [];
+    const client: any = {
+      async get() {
+        return { projectID: "proj-wt" };
+      },
+      async create() {
+        return { id: `wt-fb-${++count}` };
+      },
+      async prompt() {},
+      async wait() {},
+      async context() {
+        return [];
+      },
+      async generate() {
+        return { text: "" };
+      },
+      async synthetic(input: { sessionID: string; text: string }) {
+        synthetics.push(input);
+      },
+    };
+    const failingWorktree: any = {
+      async create() {
+        throw new Error("git worktree locked");
+      },
+      async remove() {},
+    };
+    const control = createSwarmControlPlane(client, storage, failingWorktree);
+    const member = await control.spawn({
+      parentSessionID: "coord-wt",
+      boardId: "b-wt-fb",
+      name: "alpha",
+      brief: "Audit auth",
+      useWorktree: true,
+      channels: ["security"],
+    });
+    expect(member.worktreeFallback).toBe(true);
+    expect(member.readOnly).toBe(true);
+    expect(isReadOnlySession(member.sessionID)).toBe(true);
+
+    // Wait for spawn prompt/wait microtask to park worker
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Worker posts #2, coordinator replies with replyTo: 2 (no explicit @alpha or `to`)
+    const workerPost = await postToBoard(storage, "b-wt-fb", {
+      author: "alpha",
+      message: "Found issue in token.ts",
+    });
+    const replyPost = await postToBoard(storage, "b-wt-fb", {
+      author: "coordinator",
+      replyTo: workerPost.seq,
+      message: "Please verify expiry check",
+    });
+
+    const waitStatus = await checkPeerWait(storage, "b-wt-fb", "alpha", workerPost.seq);
+    expect(waitStatus.hasUnreadPeerActivity).toBe(true);
+    expect(waitStatus.unreadForWorker.map((p) => p.seq)).toEqual([replyPost.seq]);
+
+    const woken = await control.notifyMentions("b-wt-fb", replyPost);
+    expect(woken).toEqual(["alpha"]);
+
+    // Case-insensitive / @-prefixed workerId read cursor normalization
+    markSwarmWorkerRead("b-wt-fb", "@Alpha", replyPost.seq + 5);
+    expect(getSwarmWorkerMeta(member.sessionID)?.lastSeenSeq).toBe(replyPost.seq + 5);
+
+    // @#channel mention unanswered by a waiting subscriber triggers unanswered_mention stall
+    await createChannel(storage, "b-wt-fb", "security", "coordinator", undefined, ["alpha"]);
+    await postToBoard(storage, "b-wt-fb", {
+      author: "coordinator",
+      message: "@#security urgent check needed",
+    });
+    const stalls = await detectBoardStalls(storage, "b-wt-fb", [
+      { name: "alpha", status: "waiting", lastActivityAt: Date.now() },
+    ]);
+    expect(stalls.some((s) => s.kind === "unanswered_mention" && s.member === "alpha")).toBe(true);
+
+    await control.kill("b-wt-fb", "alpha");
+    expect(isReadOnlySession(member.sessionID)).toBe(false);
+    await control.killAll();
   });
 });

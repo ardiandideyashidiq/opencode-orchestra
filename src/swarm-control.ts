@@ -1,10 +1,13 @@
 import {
   createChannel,
   getBoardHead,
+  getSwarmBoardState,
   listChannels,
   matchesWorkerOrGroup,
   parseChannelMentions,
   postToBoard,
+  readBoardBySeqs,
+  setSwarmGoal,
   updateChannelSubscription,
   type BoardPost,
   type PluginStorage,
@@ -16,8 +19,11 @@ import type { ModelRef } from "./parser.js";
 import type { BoostSessionClient } from "./pipeline.js";
 import {
   clearBoardOwners,
+  markSwarmWorkerRead,
   registerBoardOwner,
+  registerReadOnlySession,
   registerSwarmWorkerSession,
+  unregisterReadOnlySession,
   unregisterSwarmWorkerSession,
 } from "./session-registry.js";
 
@@ -32,11 +38,14 @@ export interface SwarmRosterMember {
   readonly brief: string;
   model?: ModelRef;
   worktreeDirectory?: string;
+  worktreeFallback?: boolean;
+  readOnly?: boolean;
   projectID?: string;
   readonly channels: string[];
   status: RosterMemberStatus;
   lastError?: string;
   readonly createdAt: number;
+  lastActivityAt: number;
 }
 
 export interface SwarmControlSessionClient extends BoostSessionClient {
@@ -82,6 +91,7 @@ export interface SwarmControlPlane {
   kill(boardId: string, name: string): Promise<boolean>;
   switchModel(boardId: string, name: string, model: ModelRef, reason?: string): Promise<boolean>;
   notifyMentions(boardId: string, post: BoardPost): Promise<string[]>;
+  touchMember(boardId: string, name: string): void;
   killAll(): Promise<void>;
   findMemberBySession(
     boardId: string,
@@ -150,6 +160,7 @@ export function createSwarmControlPlane(
       const channels = Array.isArray(input.channels) && input.channels.length > 0
         ? Array.from(new Set(input.channels.map((c) => c.trim().replace(/^#+/, "").toLowerCase()).filter(Boolean)))
         : ["main"];
+      const now = Date.now();
       const member = {
         boardId: input.boardId,
         name: normalized,
@@ -157,7 +168,8 @@ export function createSwarmControlPlane(
         brief: input.brief,
         channels,
         status: "working",
-        createdAt: Date.now(),
+        createdAt: now,
+        lastActivityAt: now,
       } as SwarmRosterMember;
       roster.set(normalized, member);
       registerBoardOwner(input.boardId, input.parentSessionID);
@@ -184,7 +196,12 @@ export function createSwarmControlPlane(
             member.worktreeDirectory = worktreeDirectory;
           } catch {
             worktreeDirectory = undefined;
+            member.worktreeFallback = true;
+            member.readOnly = true;
           }
+        } else if (input.useWorktree) {
+          member.worktreeFallback = true;
+          member.readOnly = true;
         }
 
         const child = await raceWithTimeout(
@@ -199,6 +216,9 @@ export function createSwarmControlPlane(
         );
         childID = child.id;
         member.sessionID = child.id;
+        if (member.readOnly) {
+          registerReadOnlySession(child.id);
+        }
 
         // Actually create/subscribe topic channels (previously spawn only
         // recorded names, so subscriptions never existed in storage).
@@ -231,14 +251,19 @@ export function createSwarmControlPlane(
 
         registerSwarmWorkerSession(child.id, input.boardId, normalized, post.seq);
 
+        const readOnlyNotice = member.readOnly
+          ? "\n\n> [!IMPORTANT] Worktree isolation was requested but fell back to the shared workspace. Do NOT modify any files; report findings only."
+          : "";
+
         const promptText = [
-          `You are Swarm Worker **${normalized}** on shared board \`${input.boardId}\` (channels: ${channels.join(", ")}).`,
+          `You are Swarm Worker **${normalized}** on shared board \`${input.boardId}\` (channels: ${channels.join(", ")}).${readOnlyNotice}`,
           `## Assignment\n${input.brief}`,
           ...(forkedContext ? ["", `## Forked Context (from ${input.forkFrom})\n${forkedContext}`] : []),
           "",
           "## Board Protocol",
-          `- Use \`swarm_board_post(boardId="${input.boardId}", author="${normalized}", message="...")\` to report progress, findings, or @mention peers.`,
-          `- Use \`swarm_board_read(boardId="${input.boardId}", workerId="${normalized}")\` to read peer updates. Cite prior posts by \`#seq\` rather than copy-pasting.`,
+          `- Use \`swarm_board_post(boardId="${input.boardId}", author="${normalized}", message="...")\` (with optional \`replyTo\` \`#seq\` and \`channel\`) to report progress, findings, or @mention peers.`,
+          `- Use \`swarm_board_read(boardId="${input.boardId}", workerId="${normalized}")\` to read peer updates and \`swarm_wait_check(boardId="${input.boardId}", workerId="${normalized}")\` before parking. Cite prior posts by \`#seq\` rather than copy-pasting.`,
+          `- If assigned a structured task, update its progress via \`swarm_task(boardId="${input.boardId}", op="update", id="...", status="done"|"failed"|"blocked", summary="...")\`.`,
           "- When your current assignment is complete, post a concise summary to the board and stop (you will be woken automatically if @mentioned).",
         ].join("\n");
 
@@ -255,11 +280,13 @@ export function createSwarmControlPlane(
           .then(() => {
             if (member.status === "working") {
               member.status = "waiting";
+              member.lastActivityAt = Date.now();
             }
           })
           .catch(async (err) => {
             if (member.status === "killed") return;
             member.status = "failed";
+            member.lastActivityAt = Date.now();
             member.lastError = err instanceof Error ? err.message : String(err);
             await postToBoard(storage, input.boardId, {
               author: normalized,
@@ -274,6 +301,7 @@ export function createSwarmControlPlane(
         if (roster.get(normalized) === member) roster.delete(normalized);
         if (childID) {
           unregisterSwarmWorkerSession(childID);
+          if (member.readOnly) unregisterReadOnlySession(childID);
           await Promise.resolve(sessionClient.interrupt?.({ sessionID: childID })).catch(() => {});
         }
         if (worktreeDirectory && effectiveProjectID && worktreeClient) {
@@ -286,7 +314,9 @@ export function createSwarmControlPlane(
     },
 
     setTitle(boardId, title) {
-      titles.set(boardId, title.trim());
+      const trimmed = title.trim();
+      titles.set(boardId, trimmed);
+      void setSwarmGoal(storage, boardId, trimmed).catch(() => {});
     },
 
     getTitle(boardId) {
@@ -295,10 +325,14 @@ export function createSwarmControlPlane(
 
     async status(boardId) {
       const roster = boards.get(boardId);
-      const head = await getBoardHead(storage, boardId);
+      const [head, state] = await Promise.all([
+        getBoardHead(storage, boardId),
+        getSwarmBoardState(storage, boardId).catch(() => undefined),
+      ]);
+      const effectiveTitle = titles.get(boardId) ?? state?.goal;
       return {
         boardId,
-        ...(titles.get(boardId) ? { title: titles.get(boardId) } : {}),
+        ...(effectiveTitle ? { title: effectiveTitle } : {}),
         members: roster ? Array.from(roster.values()) : [],
         latestSeq: head.latestSeq,
         totalPosts: head.totalPosts,
@@ -322,6 +356,7 @@ export function createSwarmControlPlane(
         member.status = "killed";
         killedAny = true;
         unregisterSwarmWorkerSession(member.sessionID);
+        if (member.readOnly) unregisterReadOnlySession(member.sessionID);
         await Promise.resolve(
           sessionClient.interrupt?.({ sessionID: member.sessionID }),
         ).catch(() => {});
@@ -358,6 +393,7 @@ export function createSwarmControlPlane(
       await sessionClient.switchModel({ sessionID: member.sessionID, model });
       member.model = model;
       member.status = "working";
+      member.lastActivityAt = Date.now();
       member.lastError = undefined;
       await postToBoard(storage, boardId, {
         author: "coordinator",
@@ -379,11 +415,15 @@ export function createSwarmControlPlane(
           });
         })()
         .then(() => {
-          if (member.status === "working") member.status = "waiting";
+          if (member.status === "working") {
+            member.status = "waiting";
+            member.lastActivityAt = Date.now();
+          }
         })
         .catch(async (err) => {
           if (member.status === "killed") return;
           member.status = "failed";
+          member.lastActivityAt = Date.now();
           member.lastError = err instanceof Error ? err.message : String(err);
         });
       return true;
@@ -397,6 +437,13 @@ export function createSwarmControlPlane(
       if (post.to) targets.add(normalizeName(post.to));
       if (Array.isArray(post.mentions)) {
         for (const m of post.mentions) targets.add(normalizeName(m));
+      }
+      if (typeof post.replyTo === "number") {
+        const parents = await readBoardBySeqs(storage, boardId, [post.replyTo]).catch(() => []);
+        const parentAuthor = parents[0]?.author ? normalizeName(parents[0].author) : "";
+        if (parentAuthor && parentAuthor !== "coordinator" && parentAuthor !== "all") {
+          targets.add(parentAuthor);
+        }
       }
       const channelMentions = parseChannelMentions(post.message);
       if (channelMentions.length > 0) {
@@ -420,6 +467,8 @@ export function createSwarmControlPlane(
         if (!matched) continue;
 
         member.status = "working";
+        member.lastActivityAt = Date.now();
+        markSwarmWorkerRead(boardId, member.name, post.seq);
         woken.push(member.name);
         void (async () => {
             await raceWithTimeout(
@@ -438,11 +487,13 @@ export function createSwarmControlPlane(
           .then(() => {
             if (member.status === "working") {
               member.status = "waiting";
+              member.lastActivityAt = Date.now();
             }
           })
           .catch(async (err) => {
             if (member.status === "killed") return;
             member.status = "failed";
+            member.lastActivityAt = Date.now();
             member.lastError = err instanceof Error ? err.message : String(err);
             await postToBoard(storage, boardId, {
               author: member.name,
@@ -453,12 +504,20 @@ export function createSwarmControlPlane(
       return woken;
     },
 
+    touchMember(boardId, name) {
+      const member = boards.get(boardId)?.get(normalizeName(name));
+      if (member) {
+        member.lastActivityAt = Date.now();
+      }
+    },
+
     async killAll() {
       for (const [boardId, roster] of boards.entries()) {
         for (const member of roster.values()) {
           if (member.status !== "killed") {
             member.status = "killed";
             unregisterSwarmWorkerSession(member.sessionID);
+            if (member.readOnly) unregisterReadOnlySession(member.sessionID);
             await Promise.resolve(
               sessionClient.interrupt?.({ sessionID: member.sessionID }),
             ).catch(() => {});

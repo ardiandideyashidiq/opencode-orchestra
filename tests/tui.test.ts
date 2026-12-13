@@ -12,6 +12,7 @@ test("Boost sidebar scopes workers and distinguishes live tools from waiting", a
     finished: { id: "finished", parentID: "root", title: "Boost Final Verifier", outcome: "succeeded" },
     unrelated: { id: "unrelated", parentID: "root", title: "Explore agent" },
     elsewhere: { id: "elsewhere", parentID: "other", title: "Boost DeepCoder Fix #3" },
+    worktreeWorker: { id: "worktreeWorker", title: "Swarm Worker (alpha)" },
   };
   let claim!: SlotClaim<"sidebar.content">;
   let clearHistory!: () => Promise<void>;
@@ -64,6 +65,7 @@ test("Boost sidebar scopes workers and distinguishes live tools from waiting", a
   expect(frame).not.toContain("Done");
   expect(frame).not.toContain("Explore");
   expect(frame).not.toContain("Fix #3");
+  expect(frame).toContain("Swarm Wor...");
 
   const spans = screen.captureSpans().lines.flatMap((line) => line.spans);
   const running = spans.find((span) => span.text.includes("Running:"));

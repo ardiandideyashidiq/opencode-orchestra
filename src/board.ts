@@ -9,6 +9,7 @@ export interface BoardPost {
   author: string;
   to?: string;
   channel?: string;
+  replyTo?: number;
   mentions?: string[];
   message: string;
   timestamp: number;
@@ -233,6 +234,7 @@ export async function postToBoard(
       author: entry.author,
       ...(entry.to ? { to: entry.to } : {}),
       ...(entry.channel ? { channel: entry.channel } : {}),
+      ...(typeof entry.replyTo === "number" && entry.replyTo > 0 ? { replyTo: entry.replyTo } : {}),
       ...(mentions.length > 0 ? { mentions } : {}),
       message: cappedMessage,
       timestamp: Date.now(),
@@ -326,6 +328,11 @@ export async function checkPeerWait(
   } catch {
     subscribedChannels = new Set<string>();
   }
+  let replyAuthorBySeq: Map<number, string> | undefined;
+  if (allNew.some((p) => typeof p.replyTo === "number")) {
+    const allPosts = await readBoard(storage, boardId, 0).catch(() => [] as BoardPost[]);
+    replyAuthorBySeq = new Map(allPosts.map((p) => [p.seq, normalizeRecipient(p.author)]));
+  }
   const unreadForWorker = allNew.filter((p) => {
     if (normalizeRecipient(p.author) === targetId) return false;
     const normalizedTo = p.to ? normalizeRecipient(p.to) : "";
@@ -334,10 +341,13 @@ export async function checkPeerWait(
       : [];
     const channelMentions = parseChannelMentions(p.message);
     const hasChannelTarget = channelMentions.some((ch) => subscribedChannels.has(ch));
+    const isReplyToWorker =
+      typeof p.replyTo === "number" && replyAuthorBySeq?.get(p.replyTo) === targetId;
     const hasExplicitTarget = Boolean(normalizedTo) || normalizedMentions.length > 0;
-    if (!hasExplicitTarget) return hasChannelTarget || !mentionsOnly;
+    if (!hasExplicitTarget) return hasChannelTarget || isReplyToWorker || !mentionsOnly;
     return (
       hasChannelTarget ||
+      isReplyToWorker ||
       Boolean(normalizedTo && matchesWorkerOrGroup(normalizedTo, targetId)) ||
       normalizedMentions.some((m) => matchesWorkerOrGroup(m, targetId))
     );
@@ -365,4 +375,225 @@ export async function saveBoostState(
   state: BoostRunState,
 ): Promise<void> {
   await storage.set(boostKey(runId), state);
+}
+
+export type SwarmTaskStatus = "pending" | "in_progress" | "done" | "failed" | "blocked";
+
+export interface SwarmTask {
+  id: string;
+  title: string;
+  assignee?: string;
+  status: SwarmTaskStatus;
+  summary?: string;
+  updatedAt: number;
+}
+
+export interface SwarmBoardState {
+  boardId: string;
+  goal?: string;
+  tasks: SwarmTask[];
+  updatedAt: number;
+}
+
+function swarmStateKey(boardId: string): string {
+  return `swarm:state:${boardId}`;
+}
+
+export async function getSwarmBoardState(
+  storage: PluginStorage,
+  boardId: string,
+): Promise<SwarmBoardState | undefined> {
+  const raw = await storage.get(swarmStateKey(boardId));
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Partial<SwarmBoardState>;
+  return {
+    boardId,
+    ...(typeof obj.goal === "string" ? { goal: obj.goal } : {}),
+    tasks: Array.isArray(obj.tasks) ? (obj.tasks as SwarmTask[]) : [],
+    updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : Date.now(),
+  };
+}
+
+export async function setSwarmGoal(
+  storage: PluginStorage,
+  boardId: string,
+  goal: string,
+): Promise<SwarmBoardState> {
+  return withBoardLock(swarmStateKey(boardId), async () => {
+    const existing = await getSwarmBoardState(storage, boardId);
+    const next: SwarmBoardState = {
+      boardId,
+      goal: goal.trim(),
+      tasks: existing?.tasks ?? [],
+      updatedAt: Date.now(),
+    };
+    await storage.set(swarmStateKey(boardId), next);
+    return next;
+  });
+}
+
+export async function upsertSwarmTask(
+  storage: PluginStorage,
+  boardId: string,
+  input: {
+    id: string;
+    title?: string;
+    assignee?: string;
+    status?: SwarmTaskStatus;
+    summary?: string;
+  },
+): Promise<SwarmTask> {
+  const taskId = input.id.trim();
+  if (!taskId) {
+    throw new Error("Task id is required.");
+  }
+  return withBoardLock(swarmStateKey(boardId), async () => {
+    const existing = await getSwarmBoardState(storage, boardId);
+    const tasks = existing?.tasks ? [...existing.tasks] : [];
+    const idx = tasks.findIndex((t) => t.id === taskId);
+    const now = Date.now();
+    if (idx >= 0) {
+      const prev = tasks[idx];
+      const updated: SwarmTask = {
+        ...prev,
+        ...(input.title !== undefined ? { title: input.title.trim() } : {}),
+        ...(input.assignee !== undefined
+          ? { assignee: normalizeRecipient(input.assignee) || undefined }
+          : {}),
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.summary !== undefined ? { summary: input.summary } : {}),
+        updatedAt: now,
+      };
+      tasks[idx] = updated;
+      await storage.set(swarmStateKey(boardId), {
+        boardId,
+        ...(existing?.goal ? { goal: existing.goal } : {}),
+        tasks,
+        updatedAt: now,
+      } satisfies SwarmBoardState);
+      return updated;
+    }
+    const created: SwarmTask = {
+      id: taskId,
+      title: (input.title ?? taskId).trim(),
+      ...(input.assignee ? { assignee: normalizeRecipient(input.assignee) } : {}),
+      status: input.status ?? "pending",
+      ...(input.summary ? { summary: input.summary } : {}),
+      updatedAt: now,
+    };
+    tasks.push(created);
+    await storage.set(swarmStateKey(boardId), {
+      boardId,
+      ...(existing?.goal ? { goal: existing.goal } : {}),
+      tasks,
+      updatedAt: now,
+    } satisfies SwarmBoardState);
+    return created;
+  });
+}
+
+export async function listSwarmTasks(
+  storage: PluginStorage,
+  boardId: string,
+): Promise<SwarmTask[]> {
+  const state = await getSwarmBoardState(storage, boardId);
+  return state?.tasks ?? [];
+}
+
+export interface BoardStallWarning {
+  kind: "unanswered_mention" | "silent_worker" | "failed_worker";
+  member: string;
+  detail: string;
+}
+
+export async function detectBoardStalls(
+  storage: PluginStorage,
+  boardId: string,
+  members: ReadonlyArray<{
+    name: string;
+    status: string;
+    lastActivityAt?: number;
+    lastError?: string;
+  }>,
+  options?: { now?: number; silentThresholdMs?: number },
+): Promise<BoardStallWarning[]> {
+  if (members.length === 0) return [];
+  const now = options?.now ?? Date.now();
+  const silentThresholdMs = options?.silentThresholdMs ?? 120_000;
+  const warnings: BoardStallWarning[] = [];
+  const [posts, channels] = await Promise.all([
+    readBoard(storage, boardId, 0).catch(() => [] as BoardPost[]),
+    listChannels(storage, boardId).catch(() => [] as BoardChannel[]),
+  ]);
+  const channelSubscribers = new Map<string, Set<string>>();
+  for (const ch of channels) {
+    if (!ch.archived) {
+      channelSubscribers.set(
+        ch.name,
+        new Set(ch.subscribers.map(normalizeRecipient)),
+      );
+    }
+  }
+
+  for (const m of members) {
+    const nameNorm = normalizeRecipient(m.name);
+    if (m.status === "failed") {
+      warnings.push({
+        kind: "failed_worker",
+        member: m.name,
+        detail: m.lastError
+          ? `Worker @${m.name} failed (${m.lastError}); consider swarm_model or replacement.`
+          : `Worker @${m.name} is in failed state.`,
+      });
+      continue;
+    }
+    if (
+      m.status === "working" &&
+      typeof m.lastActivityAt === "number" &&
+      now - m.lastActivityAt > silentThresholdMs
+    ) {
+      const idleSec = Math.round((now - m.lastActivityAt) / 1000);
+      warnings.push({
+        kind: "silent_worker",
+        member: m.name,
+        detail: `Worker @${m.name} has been working with no board activity for ${idleSec}s.`,
+      });
+    }
+    if (m.status === "waiting" && posts.length > 0) {
+      let latestMentionSeq = 0;
+      let latestAuthor = "";
+      let latestReplySeq = 0;
+      for (const p of posts) {
+        const pAuthor = normalizeRecipient(p.author);
+        if (pAuthor === nameNorm) {
+          latestReplySeq = Math.max(latestReplySeq, p.seq);
+          continue;
+        }
+        const toNorm = p.to ? normalizeRecipient(p.to) : "";
+        const mentionsNorm = Array.isArray(p.mentions)
+          ? p.mentions.map(normalizeRecipient)
+          : [];
+        const channelMentions = parseChannelMentions(p.message);
+        const targetedByChannel = channelMentions.some((ch) =>
+          channelSubscribers.get(ch)?.has(nameNorm),
+        );
+        const targeted =
+          targetedByChannel ||
+          (toNorm && toNorm !== "all" && matchesWorkerOrGroup(toNorm, nameNorm)) ||
+          mentionsNorm.some((x) => x !== "all" && matchesWorkerOrGroup(x, nameNorm));
+        if (targeted && p.seq > latestMentionSeq) {
+          latestMentionSeq = p.seq;
+          latestAuthor = p.author;
+        }
+      }
+      if (latestMentionSeq > latestReplySeq) {
+        warnings.push({
+          kind: "unanswered_mention",
+          member: m.name,
+          detail: `Worker @${m.name} is waiting with unanswered mention #${latestMentionSeq} from @${latestAuthor}.`,
+        });
+      }
+    }
+  }
+  return warnings;
 }

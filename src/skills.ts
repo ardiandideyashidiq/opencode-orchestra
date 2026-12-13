@@ -37,9 +37,10 @@ Choose the right orchestration primitive for the task:
     content: `# Orchestra Swarm Board Protocol
 
 1. **Spawn focused workers**: Give each \`swarm_spawn\` worker a distinct \`name\`, clear ownership, and definition of done.
-2. **Targeted \`@mention\` routing**: Post \`@worker-name\` (or \`to: "worker-name"\`) via \`swarm_board_post\` to wake a \`waiting\` worker automatically. Use \`channel\` (e.g. \`blockers\`, \`handoffs\`) to keep topics organized.
-3. **Park cleanly**: After posting your result to the board, stop your turn — you will be woken if mentioned.
-4. **Land & clean up**: Inspect \`swarm_status({ boardId })\` and call \`swarm_kill({ boardId, name })\` once a worker's job is finished.`,
+2. **Track structured tasks**: Use \`swarm_task\` (\`create\` / \`update\` / \`list\`) and \`swarm_title\` to maintain the board goal and per-task status (\`pending\` / \`in_progress\` / \`done\` / \`failed\` / \`blocked\`).
+3. **Targeted \`@mention\` & threaded routing**: Post \`@worker-name\` (or \`to: "worker-name"\`) via \`swarm_board_post\` (with optional \`replyTo\` \`#seq\` and \`channel\`) to wake a \`waiting\` worker automatically.
+4. **Park cleanly**: After posting your result and updating your task via \`swarm_task\`, stop your turn — you will be woken if mentioned.
+5. **Land & clean up**: Inspect \`swarm_board_status({ boardId })\` (including stall warnings) and call \`swarm_kill({ boardId, name })\` once a worker's job is finished.`,
   },
   {
     id: "opencode.orchestra/verification-discipline",

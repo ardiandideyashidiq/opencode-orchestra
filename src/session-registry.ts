@@ -357,13 +357,18 @@ export function getSwarmWorkerSession(
   return swarmWorkerSessions.get(sessionID);
 }
 
+function normalizeSwarmWorkerId(workerId: string): string {
+  return workerId.trim().replace(/^@+/, "").toLowerCase();
+}
+
 export function markSwarmWorkerRead(
   boardId: string,
   workerId: string,
   seq: number,
 ): void {
+  const norm = normalizeSwarmWorkerId(workerId);
   for (const meta of swarmWorkerSessions.values()) {
-    if (meta.boardId === boardId && meta.workerId === workerId) {
+    if (meta.boardId === boardId && normalizeSwarmWorkerId(meta.workerId) === norm) {
       if (seq > meta.lastSeenSeq) {
         meta.lastSeenSeq = seq;
       }
@@ -381,10 +386,11 @@ export function advanceSwarmWorkerOnOwnPost(
   workerId: string,
   postSeq: number,
 ): void {
+  const norm = normalizeSwarmWorkerId(workerId);
   for (const meta of swarmWorkerSessions.values()) {
     if (
       meta.boardId === boardId &&
-      meta.workerId === workerId &&
+      normalizeSwarmWorkerId(meta.workerId) === norm &&
       meta.lastSeenSeq === postSeq - 1
     ) {
       meta.lastSeenSeq = postSeq;

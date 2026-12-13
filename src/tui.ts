@@ -41,7 +41,8 @@ function visibleWorkers(sessions: Sessions, parentID: string, clearedAt: number)
   const workers = [...new Set(sessions.family(parentID))]
     .map((id) => sessions.get(id))
     .filter((session): session is Session =>
-      session?.parentID === parentID && BOOST_WORKER.test(session.title ?? ""))
+      (session?.parentID === parentID || session?.parentID === undefined) &&
+      BOOST_WORKER.test(session?.title ?? ""))
     .sort((a, b) => b.time.updated - a.time.updated);
   const running = workers.filter((session) => sessions.status(session.id) === "running");
   const idle = workers.filter((session) => sessions.status(session.id) === "idle" &&

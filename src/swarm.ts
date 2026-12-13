@@ -1,6 +1,8 @@
 import {
   postToBoard,
   readBoard,
+  setSwarmGoal,
+  upsertSwarmTask,
   type PluginStorage,
 } from "./board.js";
 import {
@@ -126,7 +128,7 @@ export function buildSwarmWorkerPrompt(
   sharedWorkspaceReadOnly?: boolean,
 ): string {
   const boardSection = boardId
-    ? `\n\n## Shared Message Board\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, and \`swarm_board_post\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` (with \`workerId="${workerId}"\`, optional \`channel\`) at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`, optional \`channel\`, and \`@worker-N\` mentions to tag peers).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
+    ? `\n\n## Shared Message Board & Tasks\nYou have access to \`swarm_board_head\`, \`swarm_board_read\`, \`swarm_wait_check\`, \`swarm_board_post\`, and \`swarm_task\` for \`boardId="${boardId}"\`.\n- Call \`swarm_board_head\` or \`swarm_board_read\` (with \`workerId="${workerId}"\`, optional \`channel\`) at the start/mid-run to check peer updates.\n- Post important discoveries, blockers, or handoffs via \`swarm_board_post\` (with \`author="${workerId}"\`, optional \`replyTo\` \`#seq\`, \`channel\`, and \`@worker-N\` mentions to tag peers).\n- Update your seeded task via \`swarm_task\` (\`op="update"\`, \`id="${workerId}"\`, \`status="done"|"failed"|"blocked"\`, \`summary="..."\`).\n- Before finishing, call \`swarm_wait_check\` (with \`workerId="${workerId}"\`) to ensure no unread peer handoff was missed.`
     : "";
 
   const readOnlySection = sharedWorkspaceReadOnly
@@ -382,6 +384,15 @@ export async function runSwarmPipeline(
   let seedSeq = 0;
   if (storage) {
     try {
+      await setSwarmGoal(storage, boardId, task);
+      for (let i = 0; i < slices.length; i++) {
+        await upsertSwarmTask(storage, boardId, {
+          id: `worker-${i + 1}`,
+          title: slices[i],
+          assignee: `worker-${i + 1}`,
+          status: "in_progress",
+        });
+      }
       const seedPost = await postToBoard(storage, boardId, {
         author: "coordinator",
         to: "all",
@@ -443,10 +454,10 @@ export async function runSwarmPipeline(
 
     const settled = await Promise.allSettled(
       slices.map((slice, idx) => {
-        // Worktree isolation was requested but this worker fell back to the
-        // shared workspace: force read-only so parallel workers cannot
-        // clobber each other's edits there.
-        const sharedReadOnly = Boolean(useWorktree && worktreeFallbacks[idx]);
+        // Enforce read-only whenever workers share the workspace (either
+        // --worktree was not requested or worktree creation fell back) so
+        // parallel workers cannot clobber each other's edits.
+        const sharedReadOnly = !useWorktree || Boolean(worktreeFallbacks[idx]);
         return runIsolatedWorker(
           sessionClient,
           sessionID,
@@ -512,6 +523,18 @@ export async function runSwarmPipeline(
     const succeeded = records.filter((r) => r.status === "completed");
     const failed = records.filter((r) => r.status === "failed");
 
+    if (storage) {
+      await Promise.allSettled(
+        records.map((r) =>
+          upsertSwarmTask(storage, boardId, {
+            id: r.id,
+            status: r.status === "completed" ? "done" : "failed",
+            ...(r.error ? { summary: r.error } : {}),
+          }),
+        ),
+      ).catch(() => {});
+    }
+
     if (succeeded.length === 0) {
       throw new Error(
         `All ${workerCount} Swarm Workers failed: ${failed.map((f) => `${f.id}: ${f.error}`).join("; ")}`,
@@ -524,6 +547,31 @@ export async function runSwarmPipeline(
           `<worker id="${r.id}" slice="${escapePromptTags(r.slice)}">\n${escapePromptTags(truncatePromptText(r.output ?? "", MAX_SWARM_WORKER_OUTPUT_CHARS))}\n</worker>`,
       )
       .join("\n\n");
+
+    let boardPostsCount = 0;
+    let boardLogSection = "";
+    if (storage) {
+      try {
+        const posts = await readBoard(storage, boardId, 0);
+        boardPostsCount = posts.length;
+        if (posts.length > 0) {
+          boardLogSection =
+            "\n\n<shared_board_log>\n" +
+            truncatePromptText(
+              posts
+                .map(
+                  (p) =>
+                    `#${p.seq}${p.replyTo ? ` (replyTo=#${p.replyTo})` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                )
+                .join("\n"),
+              MAX_SWARM_BOARD_LOG_CHARS,
+            ) +
+            "\n</shared_board_log>";
+        }
+      } catch {
+        // Non-fatal board read error
+      }
+    }
 
     let critiqueReport: string | undefined;
     let stage2Status: string | undefined;
@@ -541,7 +589,7 @@ export async function runSwarmPipeline(
           buildSwarmCritiqueWorkerPrompt(
             task,
             stage1Blackboard,
-            workerOutputsText,
+            workerOutputsText + boardLogSection,
             effectiveContext,
           ),
           modelOverride,
@@ -557,7 +605,7 @@ export async function runSwarmPipeline(
           buildSwarmSentinelPrompt(
             task,
             stage1Blackboard,
-            workerOutputsText,
+            workerOutputsText + boardLogSection,
             effectiveContext,
           ),
           modelOverride,
@@ -612,31 +660,6 @@ export async function runSwarmPipeline(
       records,
       stage2Status,
     );
-
-    let boardPostsCount = 0;
-    let boardLogSection = "";
-    if (storage) {
-      try {
-        const posts = await readBoard(storage, boardId, 0);
-        boardPostsCount = posts.length;
-        if (posts.length > 0) {
-          boardLogSection =
-            "\n\n<shared_board_log>\n" +
-            truncatePromptText(
-              posts
-                .map(
-                  (p) =>
-                    `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
-                )
-                .join("\n"),
-              MAX_SWARM_BOARD_LOG_CHARS,
-            ) +
-            "\n</shared_board_log>";
-        }
-      } catch {
-        // Non-fatal board read error
-      }
-    }
 
     await onProgress?.("Swarm Final Stage: Consolidating results via Synthesizer...");
     const synthRes = await runIsolatedWorker(

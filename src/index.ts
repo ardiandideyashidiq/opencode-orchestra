@@ -9,12 +9,16 @@ import {
   archiveChannel,
   checkPeerWait,
   createChannel,
+  detectBoardStalls,
   getBoardHead,
   listChannels,
+  listSwarmTasks,
   postToBoard,
   readBoard,
   readBoardBySeqs,
   updateChannelSubscription,
+  upsertSwarmTask,
+  type SwarmTaskStatus,
 } from "./board.js";
 import {
   parseBoostArgs,
@@ -960,6 +964,11 @@ export default Plugin.define({
               type: "string",
               description: "Optional topic channel name (default: main).",
             },
+            replyTo: {
+              type: "integer",
+              minimum: 1,
+              description: "Optional post sequence number (#seq) this message replies to.",
+            },
             message: {
               type: "string",
               description: "Concise status, finding, or blocker to share.",
@@ -974,6 +983,7 @@ export default Plugin.define({
             author: string;
             to?: string;
             channel?: string;
+            replyTo?: number;
             message: string;
           };
           const auth = authorizeBoardPost(input.boardId, context?.sessionID, input.author);
@@ -983,8 +993,10 @@ export default Plugin.define({
             author: effectiveAuthor,
             to: input.to,
             channel: input.channel,
+            replyTo: input.replyTo,
             message: input.message,
           });
+          swarmControl.touchMember(input.boardId, effectiveAuthor);
           advanceSwarmWorkerOnOwnPost(input.boardId, effectiveAuthor, post.seq);
           const woken = await swarmControl.notifyMentions(input.boardId, post);
           return {
@@ -1050,8 +1062,11 @@ export default Plugin.define({
                   input.channel,
                   input.limit,
                 );
+          const caller = resolveBoardCaller(input.boardId, context?.sessionID);
+          if (caller?.kind === "worker") {
+            swarmControl.touchMember(input.boardId, caller.name);
+          }
           if (input.workerId && posts.length > 0) {
-            const caller = resolveBoardCaller(input.boardId, context?.sessionID);
             const mayAdvance =
               caller?.kind === "legacy" ||
               (caller?.kind === "worker" &&
@@ -1073,7 +1088,7 @@ export default Plugin.define({
             content: posts
               .map(
                 (p) =>
-                  `#${p.seq}${p.channel ? ` [#${p.channel}]` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                  `#${p.seq}${p.channel ? ` [#${p.channel}]` : ""}${p.replyTo ? ` (replyTo=#${p.replyTo})` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
               )
               .join("\n"),
           };
@@ -1148,11 +1163,16 @@ export default Plugin.define({
               content: `Blocked: caller is worker "${caller.name}"; cannot check wait state for "${input.workerId}".`,
             };
           }
+          if (caller.kind === "worker") {
+            swarmControl.touchMember(input.boardId, caller.name);
+          }
+          const defaultAfterSeq =
+            context?.sessionID ? (getSwarmWorkerMeta(context.sessionID)?.lastSeenSeq ?? 0) : 0;
           const status = await checkPeerWait(
             ctx.storage,
             input.boardId,
             input.workerId,
-            input.afterSeq ?? 0,
+            input.afterSeq ?? defaultAfterSeq,
           );
           if (
             status.latestSeq > 0 &&
@@ -1167,7 +1187,7 @@ export default Plugin.define({
             content: status.unreadForWorker
               .map(
                 (p) =>
-                  `#${p.seq} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
+                  `#${p.seq}${p.channel ? ` [#${p.channel}]` : ""}${p.replyTo ? ` (replyTo=#${p.replyTo})` : ""} [@${p.author}${p.to ? ` -> @${p.to}` : ""}]: ${p.message}`,
               )
               .join("\n"),
           };
@@ -1302,7 +1322,7 @@ export default Plugin.define({
             content: spawned
               .map(
                 (m) =>
-                  `Spawned @${m.name} (session=${m.sessionID}${m.worktreeDirectory ? `, worktree=${m.worktreeDirectory}` : ""}) on board ${m.boardId}.`,
+                  `Spawned @${m.name} (session=${m.sessionID}${m.worktreeDirectory ? `, worktree=${m.worktreeDirectory}` : m.worktreeFallback ? ", worktree=fallback(read-only)" : ""}) on board ${m.boardId}.`,
               )
               .join("\n"),
           };
@@ -1333,11 +1353,11 @@ export default Plugin.define({
               : st.members
                   .map(
                     (m) =>
-                      `- @${m.name} [${m.status}] session=${m.sessionID}`,
+                      `- @${m.name} [${m.status}] session=${m.sessionID}${m.worktreeDirectory ? ` worktree=${m.worktreeDirectory}` : m.worktreeFallback ? " worktree=fallback(read-only)" : ""}`,
                   )
                   .join("\n");
           return {
-            content: `boardId="${st.boardId}" latestSeq=${st.latestSeq} totalPosts=${st.totalPosts}\n${rosterLines}`,
+            content: `boardId="${st.boardId}"${st.title ? ` title="${st.title}"` : ""} latestSeq=${st.latestSeq} totalPosts=${st.totalPosts}\n${rosterLines}`,
           };
         },
       });
@@ -1391,10 +1411,12 @@ export default Plugin.define({
         },
         execute: async (rawInput) => {
           const input = rawInput as { boardId: string };
-          const [st, head] = await Promise.all([
+          const [st, head, tasks] = await Promise.all([
             swarmControl.status(input.boardId),
             getBoardHead(ctx.storage, input.boardId),
+            listSwarmTasks(ctx.storage, input.boardId).catch(() => []),
           ]);
+          const stalls = await detectBoardStalls(ctx.storage, input.boardId, st.members);
           const rows =
             st.members.length === 0
               ? "(no dynamic roster members)"
@@ -1405,13 +1427,34 @@ export default Plugin.define({
                     return `| @${m.name} | ${m.status} | ${modelStr} | #${meta?.lastSeenSeq ?? 0} | ${m.lastError ?? "-"} |`;
                   })
                   .join("\n");
+          const taskLines =
+            tasks.length > 0
+              ? [
+                  "",
+                  "### Tasks",
+                  ...tasks.map(
+                    (t) =>
+                      `- **${t.id}** [${t.status}]${t.assignee ? ` (@${t.assignee})` : ""}: ${t.title}${t.summary ? ` — ${t.summary}` : ""}`,
+                  ),
+                ]
+              : [];
+          const stallLines =
+            stalls.length > 0
+              ? [
+                  "",
+                  "### Stall Warnings",
+                  ...stalls.map((w) => `- [${w.kind}] ${w.detail}`),
+                ]
+              : [];
           return {
             content: [
-              `boardId="${input.boardId}"${st.title ? ` title="${st.title}"` : ""} latestSeq=${head.latestSeq} totalPosts=${head.totalPosts} channels=${head.channels.join(", ") || "general"}`,
+              `boardId="${input.boardId}"${st.title ? ` title="${st.title}"` : ""} latestSeq=${head.latestSeq} totalPosts=${head.totalPosts} channels=${head.channels.join(", ") || "main"}`,
               "",
               "| Member | State | Model | Read | Error |",
               "| :--- | :--- | :--- | :--- | :--- |",
               rows,
+              ...taskLines,
+              ...stallLines,
             ].join("\n"),
           };
         },
@@ -1574,6 +1617,109 @@ export default Plugin.define({
       });
 
       editor.add({
+        name: "swarm_task",
+        description:
+          "Create, update, or list structured tasks on a Swarm board (tracks id, title, assignee, status, summary).",
+        input: {
+          type: "object",
+          properties: {
+            boardId: { type: "string", description: "The Swarm board identifier." },
+            op: {
+              type: "string",
+              enum: ["create", "update", "list"],
+              description: "Task operation to perform.",
+            },
+            id: { type: "string", description: "Task ID (required for create/update)." },
+            title: { type: "string", description: "Short task title (for create/update)." },
+            assignee: { type: "string", description: "Optional worker name assigned to this task." },
+            status: {
+              type: "string",
+              enum: ["pending", "in_progress", "done", "failed", "blocked"],
+              description: "Task status.",
+            },
+            summary: { type: "string", description: "Optional completion summary or blocker detail." },
+          },
+          required: ["boardId", "op"],
+          additionalProperties: false,
+        },
+        execute: async (rawInput, context) => {
+          const input = rawInput as {
+            boardId: string;
+            op: "create" | "update" | "list";
+            id?: string;
+            title?: string;
+            assignee?: string;
+            status?: SwarmTaskStatus;
+            summary?: string;
+          };
+          if (input.op === "list") {
+            const tasks = await listSwarmTasks(ctx.storage, input.boardId);
+            if (tasks.length === 0) return { content: "(no structured tasks on board)" };
+            return {
+              content: tasks
+                .map(
+                  (t) =>
+                    `- ${t.id} [${t.status}]${t.assignee ? ` (@${t.assignee})` : ""}: ${t.title}${t.summary ? ` — ${t.summary}` : ""}`,
+                )
+                .join("\n"),
+            };
+          }
+          if (!input.id) return { content: `Task id is required for op="${input.op}".` };
+          const caller = resolveBoardCaller(input.boardId, context?.sessionID);
+          if (!caller) {
+            return {
+              content: `Blocked: session "${context?.sessionID}" is not a member of board "${input.boardId}".`,
+            };
+          }
+          if (caller.kind === "worker") {
+            if (input.op === "create") {
+              return {
+                content: `Blocked: worker "${caller.name}" cannot create new board tasks; only the coordinator can create tasks.`,
+              };
+            }
+            if (input.assignee && normalizeCallerName(input.assignee) !== normalizeCallerName(caller.name)) {
+              return {
+                content: `Blocked: worker "${caller.name}" cannot reassign task "${input.id}" to "${input.assignee}".`,
+              };
+            }
+          }
+          if (input.op === "update") {
+            const existing = (await listSwarmTasks(ctx.storage, input.boardId)).find(
+              (t) => t.id === input.id,
+            );
+            if (!existing) {
+              return { content: `Task "${input.id}" not found on board ${input.boardId}.` };
+            }
+            if (
+              caller.kind === "worker" &&
+              existing.assignee &&
+              normalizeCallerName(existing.assignee) !== normalizeCallerName(caller.name)
+            ) {
+              return {
+                content: `Blocked: worker "${caller.name}" cannot update task "${input.id}" assigned to "${existing.assignee}".`,
+              };
+            }
+          }
+          const updated = await upsertSwarmTask(ctx.storage, input.boardId, {
+            id: input.id,
+            title: input.title,
+            assignee:
+              caller.kind === "worker" && !input.assignee
+                ? caller.name
+                : input.assignee,
+            status: input.status,
+            summary: input.summary,
+          });
+          if (caller.kind === "worker") {
+            swarmControl.touchMember(input.boardId, caller.name);
+          }
+          return {
+            content: `Task ${updated.id} [${updated.status}]${updated.assignee ? ` (@${updated.assignee})` : ""}: ${updated.title}`,
+          };
+        },
+      });
+
+      editor.add({
         name: "orchestra_status",
         description:
           "Inspect active and recent opencode-orchestra background runs (status and latest progress).",
@@ -1665,7 +1811,8 @@ export default Plugin.define({
             normalizedTool === "swarm_board_post" ||
             normalizedTool === "swarm_board_read" ||
             normalizedTool === "swarm_wait_check" ||
-            normalizedTool === "swarm_board_head";
+            normalizedTool === "swarm_board_head" ||
+            normalizedTool === "swarm_task";
           const turnState = recordWorkerTurn(event.sessionID);
           if (turnState?.exceeded && !isBoardHandoffTool) {
             throw new Error(
