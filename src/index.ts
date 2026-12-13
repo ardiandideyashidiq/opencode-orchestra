@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin";
 import {
   createRunRegistry,
   dispatchBackground,
+  MAX_RETAINED_RUNS,
   type VerificationOutcome,
 } from "./dispatch.js";
 import {
@@ -21,11 +22,18 @@ import {
   parseSwarmArgs,
   parseTeamworkArgs,
   type BoostMode,
+  type BoostRouting,
   type ModelRef,
   type SwarmMode,
   type TeamworkMode,
 } from "./parser.js";
-import { runBoostPipeline, type BoostPipelineResult } from "./pipeline.js";
+import {
+  DEFAULT_MAX_EXPLORATION_CALLS,
+  DEFAULT_MAX_WORKER_TURNS,
+  DEFAULT_WORKER_TIMEOUT_MS,
+  runBoostPipeline,
+  type BoostPipelineResult,
+} from "./pipeline.js";
 import { runSwarmPipeline, type SwarmPipelineResult } from "./swarm.js";
 import { createSwarmControlPlane } from "./swarm-control.js";
 import {
@@ -58,6 +66,8 @@ import {
 
 interface PluginConfig {
   defaultMode?: BoostMode;
+  boostRouting?: BoostRouting;
+  boostWorktree?: boolean;
   improvementRounds?: number;
   maxExtraVerificationRounds?: number;
   teamworkDefaultMode?: TeamworkMode;
@@ -66,6 +76,8 @@ interface PluginConfig {
   swarmDefaultMode?: SwarmMode;
   swarmWorkers?: number;
   workerTimeoutMs?: number;
+  maxWorkerTurns?: number;
+  maxExplorationCalls?: number;
   model?: string;
 }
 
@@ -85,6 +97,8 @@ function clampInt(
 
 function readPluginConfig(options: Record<string, unknown> | undefined): {
   defaultMode: BoostMode;
+  boostRouting: BoostRouting;
+  boostWorktree: boolean;
   improvementRounds: number;
   maxExtraVerificationRounds: number;
   teamworkDefaultMode: TeamworkMode;
@@ -93,12 +107,18 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
   swarmDefaultMode: SwarmMode;
   swarmWorkers: number;
   workerTimeoutMs: number;
+  maxWorkerTurns: number;
+  maxExplorationCalls: number;
   modelOverride?: ModelRef;
 } {
   const cfg = (options ?? {}) as PluginConfig;
   const defaultMode: BoostMode =
     cfg.defaultMode === "coder" || cfg.defaultMode === "investigate"
       ? cfg.defaultMode
+      : "auto";
+  const boostRouting: BoostRouting =
+    cfg.boostRouting === "solo" || cfg.boostRouting === "delegate"
+      ? cfg.boostRouting
       : "auto";
   const teamworkDefaultMode: TeamworkMode =
     cfg.teamworkDefaultMode === "swe" ||
@@ -117,6 +137,8 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
 
   return {
     defaultMode,
+    boostRouting,
+    boostWorktree: cfg.boostWorktree === true,
     improvementRounds: clampInt(cfg.improvementRounds, 0, 5, 1),
     maxExtraVerificationRounds: clampInt(cfg.maxExtraVerificationRounds, 0, 3, 1),
     teamworkDefaultMode,
@@ -124,7 +146,9 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
     teamworkWorkers: clampInt(cfg.teamworkWorkers, 2, 5, 2),
     swarmDefaultMode,
     swarmWorkers: clampInt(cfg.swarmWorkers, 2, 6, 3),
-    workerTimeoutMs: clampInt(cfg.workerTimeoutMs, 1000, 60 * 60 * 1000, 10 * 60 * 1000),
+    workerTimeoutMs: clampInt(cfg.workerTimeoutMs, 1000, 60 * 60 * 1000, DEFAULT_WORKER_TIMEOUT_MS),
+    maxWorkerTurns: clampInt(cfg.maxWorkerTurns, 5, 200, DEFAULT_MAX_WORKER_TURNS),
+    maxExplorationCalls: clampInt(cfg.maxExplorationCalls, 5, 200, DEFAULT_MAX_EXPLORATION_CALLS),
     modelOverride: parseModelRef(cfg.model),
   };
 }
@@ -140,14 +164,23 @@ function verificationMode(requested: string): VerificationMode {
 function formatBoostOutput(result: BoostPipelineResult): string {
   const pipelineName =
     result.mode === "coder" ? "DeepCoder" : "DeepInvestigator";
-  return [
+  const lines = [
     `# Boost (${pipelineName}) — ${result.verificationVerdict}`,
     "",
-    `- **Pipeline**: \`${pipelineName}\` (${result.roundsExecuted} improvement round(s))`,
+    `- **Pipeline**: \`${pipelineName}\` (routing=\`${result.routing}\`, ${result.roundsExecuted} improvement round(s))`,
     `- **Isolated sub-sessions**: ${result.childSessionIDs.length}`,
-    "",
-    result.report,
-  ].join("\n");
+  ];
+  if (result.worktreeDirectory) {
+    lines.push(
+      `- **Preserved Worktree**: \`${result.worktreeDirectory}\` (review & merge before cleanup)`,
+    );
+  } else if (result.worktreeFallback) {
+    lines.push(
+      "- **Worktree**: fell back to shared workspace (worktree creation unavailable)",
+    );
+  }
+  lines.push("", result.report);
+  return lines.join("\n");
 }
 
 function formatTeamworkOutput(result: TeamworkPipelineResult): string {
@@ -225,7 +258,10 @@ export default Plugin.define({
       ctx.options as unknown as Record<string, unknown>,
     );
     const registrations: Array<{ readonly dispose: () => Promise<void> }> = [];
-    const runRegistry = createRunRegistry();
+    const runRegistry = createRunRegistry(MAX_RETAINED_RUNS, {
+      storage: ctx.storage,
+    });
+    await runRegistry.hydrate();
     const swarmControl = createSwarmControlPlane(
       ctx.session as any,
       ctx.storage,
@@ -365,7 +401,10 @@ export default Plugin.define({
       sessionID: string;
       task: string;
       mode: BoostMode;
+      routing?: BoostRouting;
       rounds?: number;
+      useWorktree?: boolean;
+      skipVerification?: boolean;
       modelOverride?: ModelRef;
       additionalContext?: string;
       continueSessionID?: string;
@@ -386,8 +425,16 @@ export default Plugin.define({
             additionalContext: params.additionalContext,
             continueSessionID: params.continueSessionID,
             mode: params.mode,
-            improvementRounds: params.rounds ?? pluginCfg.improvementRounds,
+            routing: params.routing ?? pluginCfg.boostRouting,
+            improvementRounds: params.rounds,
+            defaultImprovementRounds: pluginCfg.improvementRounds,
             maxExtraVerificationRounds: pluginCfg.maxExtraVerificationRounds,
+            skipVerification: params.skipVerification,
+            useWorktree: params.useWorktree ?? pluginCfg.boostWorktree,
+            worktree: ctx.worktree,
+            storage: ctx.storage,
+            maxWorkerTurns: pluginCfg.maxWorkerTurns,
+            maxExplorationCalls: pluginCfg.maxExplorationCalls,
             modelOverride: params.modelOverride,
             timeoutMs: pluginCfg.workerTimeoutMs,
             onProgress,
@@ -531,19 +578,24 @@ export default Plugin.define({
           const parsed = parseBoostArgs(prompt.text ?? "");
           const effectiveMode =
             parsed.mode === "auto" ? pluginCfg.defaultMode : parsed.mode;
+          const effectiveRouting =
+            parsed.routing === "auto" ? pluginCfg.boostRouting : parsed.routing;
           const modelOverride = parsed.modelOverride ?? pluginCfg.modelOverride;
           if (parsed.task) {
             const runID = launchBoost({
               sessionID,
               task: parsed.task,
               mode: effectiveMode,
-              rounds: parsed.rounds ?? pluginCfg.improvementRounds,
+              routing: effectiveRouting,
+              rounds: parsed.rounds,
+              useWorktree: parsed.useWorktree || pluginCfg.boostWorktree,
+              skipVerification: parsed.skipVerification,
               modelOverride,
             });
             await ctx.session.synthetic({
               sessionID,
               resume: false,
-              text: `[Orchestra] Dispatched ${runID} directly (mode=${effectiveMode}). Results will arrive automatically when complete.`,
+              text: `[Orchestra] Dispatched ${runID} directly (mode=${effectiveMode}, routing=${effectiveRouting}). Results will arrive automatically when complete.`,
             });
             return;
           }
@@ -684,11 +736,24 @@ export default Plugin.define({
               enum: ["auto", "coder", "investigate"],
               description: "Pipeline mode: auto (default), coder, or investigate.",
             },
+            routing: {
+              type: "string",
+              enum: ["auto", "solo", "delegate"],
+              description: "Routing strategy: auto (default; solo for simple tasks, delegate for complex tasks), solo, or delegate.",
+            },
             rounds: {
               type: "integer",
               minimum: 0,
               maximum: 5,
-              description: "Number of adversarial improvement rounds after Layer 0 (default 1).",
+              description: "Number of adversarial improvement rounds after Layer 0 (default 1 in delegate mode, 0 in solo mode).",
+            },
+            useWorktree: {
+              type: "boolean",
+              description: "Run coder workers in an isolated git worktree with automatic rollback on abort/failure (default false).",
+            },
+            skipVerification: {
+              type: "boolean",
+              description: "Skip Phase 3 independent orchestrator verification (default false).",
             },
             model: {
               type: "string",
@@ -705,7 +770,10 @@ export default Plugin.define({
             additionalContext?: string;
             continueSessionID?: string;
             mode?: BoostMode;
+            routing?: BoostRouting;
             rounds?: number;
+            useWorktree?: boolean;
+            skipVerification?: boolean;
             model?: string;
           };
 
@@ -715,7 +783,10 @@ export default Plugin.define({
             sessionID: context.sessionID,
             task: input.task,
             mode: input.mode ?? pluginCfg.defaultMode,
-            rounds: clampInt(input.rounds, 0, 5, pluginCfg.improvementRounds),
+            routing: input.routing ?? pluginCfg.boostRouting,
+            rounds: typeof input.rounds === "number" ? clampInt(input.rounds, 0, 5, pluginCfg.improvementRounds) : undefined,
+            useWorktree: input.useWorktree ?? pluginCfg.boostWorktree,
+            skipVerification: input.skipVerification,
             modelOverride,
             additionalContext: input.additionalContext,
             continueSessionID: input.continueSessionID,

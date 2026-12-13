@@ -29,8 +29,40 @@ export interface VerificationResult {
   blockers: string[];
 }
 
-const ANSWER_MARKER = "ANSWER:";
-const SECTION = /^[ \t]*(?:STATUS|ANSWER|CLAIMS|BLOCKERS|INCORRECT_CLAIMS):/i;
+const LINE_PREFIX_RE = /(?:>+|[-*+]|\d+[.)]|#{1,6})\s*/;
+const ANSWER_MARKER_RE = /^[ \t]*(?:(?:>+|[-*+]|\d+[.)]|#{1,6})\s*)?(?:\*{1,2})?ANSWER(?:\*{1,2})?:(?:\*{1,2})?/i;
+const SECTION = /^[ \t]*(?:(?:>+|[-*+]|\d+[.)]|#{1,6})\s*)?(?:\*{1,2})?(?:STATUS|ANSWER|CLAIMS|BLOCKERS|INCORRECT_CLAIMS)(?:\*{1,2})?:/i;
+
+function tryParseJsonVerificationOutput(text: string): {
+  status: "PASS" | "BLOCKED";
+  answer: string;
+  blockers: string[];
+} | undefined {
+  let candidate = text.trim();
+  const fenceMatch = candidate.match(/```(?:json)?\s*\n([\s\S]*?)\n```/i);
+  if (fenceMatch) {
+    candidate = fenceMatch[1].trim();
+  }
+  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return undefined;
+  try {
+    const parsed = JSON.parse(candidate) as Record<string, unknown>;
+    const rawStatus = typeof parsed.status === "string" ? parsed.status.trim().toUpperCase() : "";
+    if (rawStatus !== "PASS" && rawStatus !== "BLOCKED") return undefined;
+    const answer = typeof parsed.answer === "string" ? parsed.answer.trim() : "";
+    const blockers: string[] = Array.isArray(parsed.blockers)
+      ? parsed.blockers.map((b) => String(b).trim()).filter(Boolean)
+      : typeof parsed.blocker === "string" && parsed.blocker.trim()
+        ? [parsed.blocker.trim()]
+        : [];
+    return {
+      status: rawStatus as "PASS" | "BLOCKED",
+      answer,
+      blockers,
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export function buildEvidenceVerificationPrompt(
   task: string,
@@ -54,7 +86,7 @@ export function buildEvidenceVerificationPrompt(
     "",
     "Reply in exactly this form, nothing else:",
     "STATUS: PASS",
-    `${ANSWER_MARKER} <the requested answer, stated plainly, in the language of the task>`,
+    `ANSWER: <the requested answer, stated plainly, in the language of the task>`,
     "CLAIMS: <one line per checked claim: claim | verified|refuted|unverified | concrete evidence>",
     "or",
     "STATUS: BLOCKED",
@@ -75,13 +107,22 @@ export function parseVerificationOutput(text: string): {
   answer: string;
   blockers: string[];
 } {
-  const lines = text.replace(/\r/g, "").split("\n");
+  const jsonParsed = tryParseJsonVerificationOutput(text);
+  if (jsonParsed) return jsonParsed;
+
+  const normalized = text.replace(/\r/g, "");
+  const lines = normalized.split("\n");
   // Anchor STATUS to a line start so quoted mentions in prose cannot spoof it.
-  const statusMatch = text.match(/(?:^|\n)[ \t]*STATUS:\s*(PASS|BLOCKED)\b/i);
-  const answerIndex = lines.findIndex((line) => line.trim().startsWith(ANSWER_MARKER));
+  const statusMatch = normalized.match(
+    new RegExp(
+      `(?:^|\\n)[ \\t]*(?:${LINE_PREFIX_RE.source})?(?:\\*{1,2})?STATUS(?:\\*{1,2})?:(?:\\*{1,2})?\\s*(?:\\*{1,2})?(PASS|BLOCKED)\\b`,
+      "i",
+    ),
+  );
+  const answerIndex = lines.findIndex((line) => ANSWER_MARKER_RE.test(line));
   const answer: string[] = [];
   if (answerIndex >= 0) {
-    answer.push(lines[answerIndex].trim().slice(ANSWER_MARKER.length).trim());
+    answer.push(lines[answerIndex].replace(ANSWER_MARKER_RE, "").trim());
     for (let i = answerIndex + 1; i < lines.length; i++) {
       if (SECTION.test(lines[i])) break;
       answer.push(lines[i]);
@@ -91,9 +132,11 @@ export function parseVerificationOutput(text: string): {
   let collecting = false;
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^(BLOCKERS|INCORRECT_CLAIMS):/i.test(trimmed)) {
+    if (/^(?:(?:>+|[-*+]|\d+[.)]|#{1,6})\s*)?(?:\*{1,2})?(?:BLOCKERS|INCORRECT_CLAIMS)(?:\*{1,2})?:/i.test(trimmed)) {
       collecting = true;
-      const rest = trimmed.replace(/^[A-Z_ ]+:/, "").trim();
+      const rest = trimmed
+        .replace(/^(?:(?:>+|[-*+]|\d+[.)]|#{1,6})\s*)?(?:\*{1,2})?[A-Z_ ]+(?:\*{1,2})?:(?:\*{1,2})?/i, "")
+        .trim();
       if (rest) blockers.push(rest);
     } else if (collecting && trimmed && !SECTION.test(line)) {
       blockers.push(trimmed);

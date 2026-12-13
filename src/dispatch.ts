@@ -1,3 +1,4 @@
+import { withBoardLock, type PluginStorage } from "./board.js";
 import { holdCoordinator, ORCHESTRA_COMPLETION } from "./session-registry.js";
 
 export type PipelineRole = "boost" | "teamwork" | "swarm";
@@ -30,6 +31,17 @@ export interface RunRecord {
   readonly controller: AbortController;
 }
 
+export interface PersistedRunRecord {
+  readonly runID: string;
+  readonly role: PipelineRole;
+  readonly sessionID: string;
+  readonly task: string;
+  status: RunStatus;
+  progress: string;
+  readonly startedAt: number;
+  updatedAt: number;
+}
+
 export interface RunRegistry {
   register(record: RunRecord): void;
   updateProgress(runID: string, progress: string): void;
@@ -38,12 +50,20 @@ export interface RunRegistry {
   cancelAll(): number;
   get(runID: string): RunRecord | undefined;
   list(sessionID?: string): RunRecord[];
+  hydrate(): Promise<void>;
 }
 
 export const MAX_RETAINED_RUNS = 100;
+export const DEFAULT_RUN_REGISTRY_STORAGE_KEY = "orchestra:runs";
 
-export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry {
+export function createRunRegistry(
+  maxRetained = MAX_RETAINED_RUNS,
+  options?: { storage?: PluginStorage; storageKey?: string },
+): RunRegistry {
   const runs = new Map<string, RunRecord>();
+  const storage = options?.storage;
+  const storageKey = options?.storageKey ?? DEFAULT_RUN_REGISTRY_STORAGE_KEY;
+
   const prune = () => {
     if (runs.size <= maxRetained) return;
     for (const [id, rec] of runs) {
@@ -51,16 +71,36 @@ export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry 
       if (rec.status !== "running") runs.delete(id);
     }
   };
+
+  const persistSnapshot = () => {
+    if (!storage) return;
+    const snapshot: PersistedRunRecord[] = Array.from(runs.values()).map((r) => ({
+      runID: r.runID,
+      role: r.role,
+      sessionID: r.sessionID,
+      task: r.task,
+      status: r.status,
+      progress: r.progress,
+      startedAt: r.startedAt,
+      updatedAt: r.updatedAt,
+    }));
+    void withBoardLock(`registry:${storageKey}`, async () => {
+      await storage.set(storageKey, snapshot);
+    }).catch(() => {});
+  };
+
   return {
     register(record) {
       runs.set(record.runID, record);
       prune();
+      persistSnapshot();
     },
     updateProgress(runID, progress) {
       const rec = runs.get(runID);
       if (!rec || rec.status !== "running") return;
       rec.progress = progress;
       rec.updatedAt = Date.now();
+      persistSnapshot();
     },
     markStatus(runID, status, progress) {
       const rec = runs.get(runID);
@@ -68,6 +108,7 @@ export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry 
       rec.status = status;
       if (progress !== undefined) rec.progress = progress;
       rec.updatedAt = Date.now();
+      persistSnapshot();
     },
     cancel(runID) {
       const rec = runs.get(runID);
@@ -76,6 +117,7 @@ export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry 
       rec.progress = "Cancelled by user/coordinator";
       rec.updatedAt = Date.now();
       rec.controller.abort();
+      persistSnapshot();
       return true;
     },
     cancelAll() {
@@ -89,6 +131,7 @@ export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry 
           count += 1;
         }
       }
+      if (count > 0) persistSnapshot();
       return count;
     },
     get(runID) {
@@ -97,6 +140,67 @@ export function createRunRegistry(maxRetained = MAX_RETAINED_RUNS): RunRegistry 
     list(sessionID) {
       const all = Array.from(runs.values());
       return sessionID ? all.filter((r) => r.sessionID === sessionID) : all;
+    },
+    async hydrate() {
+      if (!storage) return;
+      try {
+        await withBoardLock(`registry:${storageKey}`, async () => {
+          const raw = await storage.get(storageKey);
+          if (!Array.isArray(raw)) return;
+          const validRoles = new Set<string>(["boost", "teamwork", "swarm"]);
+          const validStatuses = new Set<string>(["running", "completed", "failed", "cancelled"]);
+          let mutated = false;
+          for (const item of raw) {
+            if (!item || typeof item !== "object") continue;
+            const r = item as Partial<PersistedRunRecord>;
+            if (
+              typeof r.runID !== "string" ||
+              typeof r.role !== "string" ||
+              !validRoles.has(r.role) ||
+              typeof r.sessionID !== "string" ||
+              typeof r.task !== "string" ||
+              typeof r.status !== "string" ||
+              !validStatuses.has(r.status)
+            ) {
+              continue;
+            }
+            if (runs.has(r.runID)) continue;
+            const controller = new AbortController();
+            const wasRunning = r.status === "running";
+            if (wasRunning) {
+              controller.abort();
+              mutated = true;
+            }
+            runs.set(r.runID, {
+              runID: r.runID,
+              role: r.role as PipelineRole,
+              sessionID: r.sessionID,
+              task: r.task,
+              status: wasRunning ? "failed" : (r.status as RunStatus),
+              progress: wasRunning ? "Interrupted by plugin restart" : String(r.progress ?? ""),
+              startedAt: typeof r.startedAt === "number" ? r.startedAt : Date.now(),
+              updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : Date.now(),
+              controller,
+            });
+          }
+          prune();
+          if (mutated) {
+            const snapshot: PersistedRunRecord[] = Array.from(runs.values()).map((r) => ({
+              runID: r.runID,
+              role: r.role,
+              sessionID: r.sessionID,
+              task: r.task,
+              status: r.status,
+              progress: r.progress,
+              startedAt: r.startedAt,
+              updatedAt: r.updatedAt,
+            }));
+            await storage.set(storageKey, snapshot);
+          }
+        });
+      } catch {
+        // Non-fatal storage hydration error
+      }
     },
   };
 }

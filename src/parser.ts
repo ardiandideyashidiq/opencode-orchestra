@@ -1,5 +1,6 @@
 export type BoostMode = "auto" | "coder" | "investigate";
 export type ResolvedBoostMode = "coder" | "investigate";
+export type BoostRouting = "auto" | "solo" | "delegate";
 
 export interface ModelRef {
   readonly id: string;
@@ -9,7 +10,10 @@ export interface ModelRef {
 
 export interface ParsedBoostArgs {
   mode: BoostMode;
+  routing: BoostRouting;
   rounds?: number;
+  useWorktree: boolean;
+  skipVerification: boolean;
   modelOverride?: ModelRef;
   task: string;
 }
@@ -94,7 +98,10 @@ function consumeLeadingFlags(
 
 export function parseBoostArgs(raw: string): ParsedBoostArgs {
   let mode: BoostMode = "auto";
+  let routing: BoostRouting = "auto";
   let rounds: number | undefined;
+  let useWorktree = false;
+  let skipVerification = false;
   let modelOverride: ModelRef | undefined;
 
   const task = consumeLeadingFlags(raw, (tok, peekNext, consumeNext) => {
@@ -104,6 +111,22 @@ export function parseBoostArgs(raw: string): ParsedBoostArgs {
     }
     if (tok === "--coder" || tok === "-c") {
       mode = "coder";
+      return true;
+    }
+    if (tok === "--solo" || tok === "--fast") {
+      routing = "solo";
+      return true;
+    }
+    if (tok === "--delegate" || tok === "--deep") {
+      routing = "delegate";
+      return true;
+    }
+    if (tok === "--worktree" || tok === "-w") {
+      useWorktree = true;
+      return true;
+    }
+    if (tok === "--no-verify" || tok === "--skip-verify") {
+      skipVerification = true;
       return true;
     }
     if (tok.startsWith("--rounds=")) {
@@ -139,7 +162,10 @@ export function parseBoostArgs(raw: string): ParsedBoostArgs {
 
   return {
     mode,
+    routing,
     rounds,
+    useWorktree,
+    skipVerification,
     modelOverride,
     task,
   };
@@ -229,6 +255,34 @@ export function earliestModeMatch<T>(
   return best?.mode;
 }
 
+const DELEGATE_COMPLEXITY_KEYWORDS =
+  /\b(deadlock|race condition|concurren(?:t|cy)|thread[- ]?safe|refactor|architect(?:ure)?|migrat(?:e|ion)|security|auth(?:entication|orization)?|vulnerabilit(?:y|ies)|corrupt(?:ion|ed)?|memory leak|performance|optimi[zs]e|root cause|audit|across|entire|all files|pipeline|worktree|test suite|integration|end-to-end|e2e|multi-?file|implement|build|redesign)\b/i;
+
+const SOLO_SIMPLE_KEYWORDS =
+  /^(?:what is|what does|where is|which file|how many|explain|summarize|typo|fix (?:a )?typo|rename|add comment|add jsdoc|format|check version)\b/i;
+
+export function heuristicClassifyBoostRouting(
+  task: string,
+  mode?: ResolvedBoostMode,
+): "solo" | "delegate" {
+  const trimmed = task.trim();
+  if (!trimmed) return "solo";
+  const nonEmptyLines = trimmed.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (nonEmptyLines.length >= 3 || trimmed.length > 240) {
+    return "delegate";
+  }
+  if (DELEGATE_COMPLEXITY_KEYWORDS.test(trimmed)) {
+    return "delegate";
+  }
+  if (SOLO_SIMPLE_KEYWORDS.test(trimmed)) {
+    return "solo";
+  }
+  if (mode === "investigate" && trimmed.length <= 120) {
+    return "solo";
+  }
+  return "delegate";
+}
+
 export function parseClassifierDecision(output: string, fallbackTask: string): ResolvedBoostMode {
   const mode = earliestModeMatch(output, [
     { mode: "investigate" as const, pattern: /\b(?:investigate|deepinvestigator)\b/ },
@@ -237,15 +291,55 @@ export function parseClassifierDecision(output: string, fallbackTask: string): R
   return mode ?? heuristicClassifyTask(fallbackTask);
 }
 
+function tryParseJsonVerdict(trimmed: string): { passed: boolean; reason: string } | undefined {
+  let candidate = trimmed;
+  const fenceMatch = trimmed.match(/```(?:json)?\s*\n([\s\S]*?)\n```/i);
+  if (fenceMatch) {
+    candidate = fenceMatch[1].trim();
+  }
+  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return undefined;
+  try {
+    const parsed = JSON.parse(candidate) as Record<string, unknown>;
+    const rawVerdict =
+      typeof parsed.verdict === "string"
+        ? parsed.verdict
+        : typeof parsed.status === "string"
+          ? parsed.status
+          : undefined;
+    if (!rawVerdict) return undefined;
+    const upper = rawVerdict.trim().toUpperCase();
+    const rawReason =
+      typeof parsed.reason === "string"
+        ? parsed.reason
+        : typeof parsed.detail === "string"
+          ? parsed.detail
+          : trimmed;
+    const reason =
+      rawReason.length > 1000 ? `${rawReason.slice(0, 1000)}\n...(verdict reason truncated)` : rawReason;
+    if (upper === "PASS") return { passed: true, reason };
+    if (upper === "FAIL" || upper === "BLOCKED") return { passed: false, reason };
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 export function parseVerificationDecision(output: string): {
   passed: boolean;
   reason: string;
 } {
   const trimmed = output.trim();
+  const jsonVerdict = tryParseJsonVerdict(trimmed);
+  if (jsonVerdict) return jsonVerdict;
+
   // Cap reason length so gate summaries / QA ledgers do not duplicate the
   // entire report every round (prompts ask for a concise verdict line first).
   const reason = trimmed.length > 1000 ? `${trimmed.slice(0, 1000)}\n...(verdict reason truncated)` : trimmed;
-  const clean = (s: string) => s.replace(/[*`_]/g, "").trim();
+  const clean = (s: string) =>
+    s
+      .replace(/^\s*(?:>+|[-*+]|\d+[.)]|#{1,6})\s*/g, "")
+      .replace(/[*`_]/g, "")
+      .trim();
   // Anchor verdict parsing to the first 3 non-empty lines: instructions say
   // workers must start with the verdict. A PASS there wins even if the body
   // later quotes a FAIL (and vice versa).
@@ -255,8 +349,8 @@ export function parseVerificationDecision(output: string): {
     .filter(Boolean)
     .slice(0, 3);
   const head = headLines.join("\n");
-  const passIdx = head.search(/\bVERDICT:\s*PASS\b/i);
-  const failIdx = head.search(/\bVERDICT:\s*FAIL\b/i);
+  const passIdx = head.search(/\bVERDICT\s*[:=—-]\s*PASS\b/i);
+  const failIdx = head.search(/\bVERDICT\s*[:=—-]\s*FAIL\b/i);
   if (passIdx >= 0 && (failIdx < 0 || passIdx < failIdx)) return { passed: true, reason };
   if (failIdx >= 0) return { passed: false, reason };
   const firstLine = headLines[0] ?? "";

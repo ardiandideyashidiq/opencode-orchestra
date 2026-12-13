@@ -40,12 +40,31 @@ export interface TeamworkRunState {
   updatedAt: number;
 }
 
+export interface BoostRunState {
+  runId: string;
+  mode: string;
+  routing: "solo" | "delegate";
+  task: string;
+  status: "running" | "completed" | "failed";
+  worktreeDirectory?: string;
+  milestones: Array<{
+    name: string;
+    status: "pending" | "in_progress" | "done" | "failed";
+    summary?: string;
+  }>;
+  updatedAt: number;
+}
+
 function boardKey(boardId: string): string {
   return `swarm:board:${boardId}`;
 }
 
 function teamworkKey(runId: string): string {
   return `teamwork:run:${runId}`;
+}
+
+function boostKey(runId: string): string {
+  return `boost:run:${runId}`;
 }
 
 export interface BoardChannel {
@@ -338,4 +357,12 @@ export async function saveTeamworkState(
   state: TeamworkRunState,
 ): Promise<void> {
   await storage.set(teamworkKey(runId), state);
+}
+
+export async function saveBoostState(
+  storage: PluginStorage,
+  runId: string,
+  state: BoostRunState,
+): Promise<void> {
+  await storage.set(boostKey(runId), state);
 }

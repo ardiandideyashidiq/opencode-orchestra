@@ -114,6 +114,30 @@ export function mergeAdditionalContext(
   return cleanExplicit || cleanFallback || undefined;
 }
 
+function stripMarkdownWrappers(text: string): string {
+  return text
+    .trim()
+    .replace(/^[-*+]\s*/, "")
+    .replace(/[*_`]/g, "")
+    .replace(/^\[(.*)\]$/, "$1")
+    .trim();
+}
+
+function isNegatedNoneValue(raw: string, extraPhrases: RegExp): boolean {
+  const lines = raw
+    .split(/\r?\n/)
+    .map(stripMarkdownWrappers)
+    .filter(Boolean);
+  if (lines.length === 0) return true;
+  return lines.every((cleaned) => {
+    if (/^(?:none|n\/a|no|nothing|-)\.?$/i.test(cleaned)) return true;
+    if (extraPhrases.test(cleaned)) return true;
+    // e.g. "None (all tests ran)" or "N/A — verified by unit tests"
+    if (/^(?:none|n\/a)\s*(?:\([^)]*\)|[—–-]\s*[^.\n]+)\.?$/i.test(cleaned)) return true;
+    return false;
+  });
+}
+
 /**
  * Heuristic check for whether a worker report still flags material unresolved
  * issues (e.g. Fatal Functional Bug, Shallow Verification, Critical/Blocking
@@ -123,21 +147,21 @@ export function mergeAdditionalContext(
 export function hasReportUnresolvedGaps(report: string): boolean {
   if (!report.trim()) return true;
 
-  // Explicit failure verdicts anywhere in the report
-  if (/\bVERDICT\s*:\s*FAIL\b/i.test(report)) {
+  // Explicit failure verdicts anywhere in the report (supports markdown bold/equals/JSON)
+  if (
+    /\*{0,2}\bVERDICT\b(?:\*{0,2}\s*[:=—-]|[:=—-]\*{0,2})\s*\*{0,2}FAIL\b\*{0,2}/i.test(report) ||
+    /"verdict"\s*:\s*"FAIL"/i.test(report)
+  ) {
     return true;
   }
 
-  // Known Issues / Findings section
+  // Known Issues / Findings section (supports ##, ###, ####, optional bolding, and trailing colon)
   const knownIssuesMatch = report.match(
-    /##\s*(?:\d+\.\s*)?(?:Known Issues|Remaining Issues|Findings)([\s\S]*?)(?=\n##\s|$)/i,
+    /#{2,4}\s*(?:\*{0,2})(?:\d+\.\s*)?(?:Known Issues|Remaining Issues|Findings)(?:\*{0,2}):?([\s\S]*?)(?=\n#{2,4}\s|$)/i,
   );
   if (knownIssuesMatch) {
     const body = (knownIssuesMatch[1] ?? "").trim();
-    if (
-      body &&
-      !/^(?:-\s*)?(?:none|n\/a|no known issues)(?:\s*\([^)]*\))?\.?$/i.test(body)
-    ) {
+    if (body && !isNegatedNoneValue(body, /^(?:no known issues)(?:\s*\([^)]*\))?\.?$/i)) {
       if (
         /\bFatal Functional Bug\b/i.test(body) ||
         /\bShallow Verification\b/i.test(body) ||
@@ -157,32 +181,52 @@ export function hasReportUnresolvedGaps(report: string): boolean {
     }
   }
 
-  // Verification Record section: flag non-empty Shallow Verification or Unverified aspects
+  // Verification Record section: flag non-empty Shallow Verification (same-line or multiline bullets)
   const verificationMatch = report.match(
-    /##\s*(?:\d+\.\s*)?Verification(?:\s+Record)?([\s\S]*?)(?=\n##\s|$)/i,
+    /#{2,4}\s*(?:\*{0,2})(?:\d+\.\s*)?Verification(?:\s+Record)?(?:\*{0,2}):?([\s\S]*?)(?=\n#{2,4}\s|$)/i,
   );
   if (verificationMatch) {
     const body = verificationMatch[1] ?? "";
-    const shallowLine = body.match(/Shallow Verification[^:\n]*:\s*(.+)/i);
-    if (
-      shallowLine &&
-      shallowLine[1] &&
-      !/^(?:none|n\/a|no|nothing|-)\.?$/i.test(shallowLine[1].trim().replace(/^\*+|\*+$/g, "").trim())
-    ) {
-      return true;
+    const shallowLine = body.match(/Shallow Verification[^:\n]*:\*{0,2}[ \t]*(.*)/i);
+    if (shallowLine) {
+      let shallowValue = (shallowLine[1] ?? "").trim();
+      if (!shallowValue && shallowLine.index !== undefined) {
+        const afterLine = body.slice(shallowLine.index + shallowLine[0].length);
+        const nextLines: string[] = [];
+        for (const l of afterLine.split(/\r?\n/)) {
+          const t = l.trim();
+          if (!t) continue;
+          if (/^[-*+]?\s*\*{0,2}(?:Deep Verification|Unverified aspects|Manual|Automated)\b/i.test(t)) {
+            break;
+          }
+          if (/^[-*+]\s+/.test(t) || /^\s{2,}/.test(l)) {
+            nextLines.push(t);
+          } else {
+            break;
+          }
+        }
+        shallowValue = nextLines.join("\n");
+      }
+      if (
+        shallowValue &&
+        !isNegatedNoneValue(shallowValue, /^(?:no shallow verification)\.?$/i)
+      ) {
+        return true;
+      }
     }
   }
 
   // Remaining Questions & Gaps section (used by --investigate mode)
   const remainingGapsMatch = report.match(
-    /#{2,3}\s*(?:\*{0,2})(?:\d+\.\s*)?Remaining Questions(?:\s*(?:&|and)\s*Gaps)?(?:\*{0,2})([\s\S]*?)(?=\n#{2,3}\s|$)/i,
+    /#{2,4}\s*(?:\*{0,2})(?:\d+\.\s*)?Remaining Questions(?:\s*(?:&|and)\s*Gaps)?(?:\*{0,2}):?([\s\S]*?)(?=\n#{2,4}\s|$)/i,
   );
   if (remainingGapsMatch) {
     const body = (remainingGapsMatch[1] ?? "").trim();
     if (
       body &&
-      !/^(?:-\s*)?(?:none|n\/a|no remaining (?:questions|gaps)(?:\s*(?:&|and)\s*gaps)?)(?:\s*\([^)]*\))?\.?$/i.test(
+      !isNegatedNoneValue(
         body,
+        /^(?:no (?:remaining|open) (?:questions|gaps)(?:\s*(?:&|and)\s*gaps)?)(?:\s*\([^)]*\))?\.?$/i,
       )
     ) {
       return true;

@@ -1,14 +1,21 @@
 import {
+  saveBoostState,
+  type BoostRunState,
+  type PluginStorage,
+} from "./board.js";
+import {
   extractConversationContext,
   hasReportUnresolvedGaps,
   mergeAdditionalContext,
 } from "./context.js";
 import {
   extractAssistantText,
+  heuristicClassifyBoostRouting,
   heuristicClassifyTask,
   parseClassifierDecision,
   parseVerificationDecision,
   type BoostMode,
+  type BoostRouting,
   type ModelRef,
   type ResolvedBoostMode,
   type SessionMessageLike,
@@ -108,14 +115,35 @@ export interface BoostSessionClient {
   generate(input: { sessionID: string; prompt: string }): Promise<{ text: string }>;
 }
 
+export interface BoostWorktreeClient {
+  create(input: {
+    projectID: string;
+    name?: string;
+  }): Promise<{ directory: string; branch?: string }>;
+  remove(input: {
+    projectID: string;
+    directory: string;
+    force: boolean;
+  }): Promise<void>;
+}
+
 export interface BoostPipelineOptions {
   sessionID: string;
   task: string;
   additionalContext?: string;
   continueSessionID?: string;
   mode?: BoostMode;
+  routing?: BoostRouting;
   improvementRounds?: number;
+  defaultImprovementRounds?: number;
   maxExtraVerificationRounds?: number;
+  skipVerification?: boolean;
+  useWorktree?: boolean;
+  projectID?: string;
+  worktree?: BoostWorktreeClient;
+  storage?: PluginStorage;
+  maxWorkerTurns?: number;
+  maxExplorationCalls?: number;
   modelOverride?: ModelRef;
   timeoutMs?: number;
   onProgress?: (status: string) => void | Promise<void>;
@@ -124,11 +152,14 @@ export interface BoostPipelineOptions {
 
 export interface BoostPipelineResult {
   mode: ResolvedBoostMode;
+  routing: "solo" | "delegate";
   roundsExecuted: number;
   childSessionIDs: string[];
   report: string;
   verificationVerdict: "PASS" | "FAIL" | "SKIPPED";
   verificationNote: string;
+  worktreeDirectory?: string;
+  worktreeFallback?: boolean;
 }
 
 export function throwIfAborted(signal?: AbortSignal, label = "Boost pipeline"): void {
@@ -308,6 +339,20 @@ async function resolveMode(
   }
 }
 
+function resolveRouting(
+  requestedRouting: BoostRouting,
+  task: string,
+  mode: ResolvedBoostMode,
+  explicitRounds?: number,
+  continueSessionID?: string,
+): "solo" | "delegate" {
+  if (requestedRouting === "solo") return "solo";
+  if (requestedRouting === "delegate") return "delegate";
+  if (continueSessionID) return "delegate";
+  if (explicitRounds !== undefined && explicitRounds > 0) return "delegate";
+  return heuristicClassifyBoostRouting(task, mode);
+}
+
 export async function runBoostPipeline(
   sessionClient: BoostSessionClient,
   options: BoostPipelineOptions,
@@ -318,20 +363,33 @@ export async function runBoostPipeline(
     additionalContext,
     continueSessionID,
     mode: requestedMode = "auto",
-    improvementRounds = 1,
+    routing: requestedRouting = "auto",
+    improvementRounds,
+    defaultImprovementRounds = 1,
     maxExtraVerificationRounds = 1,
+    skipVerification = false,
+    useWorktree = false,
+    projectID: explicitProjectID,
+    worktree,
+    storage,
+    maxWorkerTurns = DEFAULT_MAX_WORKER_TURNS,
+    maxExplorationCalls = DEFAULT_MAX_EXPLORATION_CALLS,
     modelOverride,
     timeoutMs,
     onProgress,
     signal,
   } = options;
 
-  const safeImprovementRounds = Number.isFinite(improvementRounds)
-    ? Math.max(0, Math.min(5, Math.floor(improvementRounds)))
-    : 1;
   const safeMaxExtraRounds = Number.isFinite(maxExtraVerificationRounds)
     ? Math.max(0, Math.min(3, Math.floor(maxExtraVerificationRounds)))
     : 1;
+  const baseMaxTurns = Number.isFinite(maxWorkerTurns)
+    ? Math.max(5, Math.min(200, Math.floor(maxWorkerTurns)))
+    : DEFAULT_MAX_WORKER_TURNS;
+  const baseMaxExploration = Number.isFinite(maxExplorationCalls)
+    ? Math.max(5, Math.min(200, Math.floor(maxExplorationCalls)))
+    : DEFAULT_MAX_EXPLORATION_CALLS;
+
   if (continueSessionID && modelOverride) {
     await onProgress?.(
       "Note: continueSessionID reuses the existing session, so modelOverride is ignored for Layer 0.",
@@ -339,6 +397,7 @@ export async function runBoostPipeline(
   }
 
   const childSessionIDs: string[] = [];
+  const boostRunId = `boost-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   throwIfAborted(signal, "Boost pipeline");
   const parentContext = await extractConversationContext(
@@ -362,151 +421,311 @@ export async function runBoostPipeline(
   );
   throwIfAborted(signal, "Boost pipeline");
 
-  const labelPrefix = mode === "coder" ? "DeepCoder" : "DeepInvestigator";
-
-  // Phase 2a: Layer 0 Worker
-  await onProgress?.(`Phase 2/3 (${labelPrefix}): Running Layer 0 worker...`);
-  const l0Prompt =
-    mode === "coder"
-      ? buildCoderWorkerL0Prompt(task, effectiveContext)
-      : buildInvestigatorWorkerL0Prompt(task, effectiveContext);
-
-  const isReadOnly = mode === "investigate";
-  const l0Result = await runIsolatedWorker(
-    sessionClient,
-    sessionID,
-    `Boost ${labelPrefix} L0`,
-    l0Prompt,
-    modelOverride,
-    signal,
-    undefined,
+  const routing = resolveRouting(
+    requestedRouting,
+    task,
+    mode,
+    improvementRounds,
     continueSessionID,
-    { readOnly: isReadOnly, timeoutMs },
   );
-  childSessionIDs.push(l0Result.sessionID);
+  const rawRounds =
+    routing === "solo"
+      ? 0
+      : improvementRounds === undefined
+        ? defaultImprovementRounds
+        : improvementRounds;
+  const safeImprovementRounds = Number.isFinite(rawRounds)
+    ? Math.max(0, Math.min(5, Math.floor(rawRounds)))
+    : 1;
 
-  let currentReport = l0Result.text;
-  let roundsExecuted = 0;
+  const workerMaxTurns =
+    routing === "solo" ? Math.min(baseMaxTurns, 20) : baseMaxTurns;
+  const workerMaxExploration =
+    routing === "solo" ? Math.min(baseMaxExploration, 15) : baseMaxExploration;
+  const verifyMaxTurns = Math.min(baseMaxTurns, 20);
 
-  // Phase 2b: Iterative Adversarial Improvement Rounds
-  for (let round = 1; round <= safeImprovementRounds; round++) {
-    roundsExecuted++;
-    await onProgress?.(
-      `Phase 2/3 (${labelPrefix}): Running Improvement Worker #${round}...`,
-    );
+  const labelPrefix = mode === "coder" ? "DeepCoder" : "DeepInvestigator";
+  const isReadOnly = mode === "investigate";
 
-    const impPrompt =
-      mode === "coder"
-        ? buildCoderImprovementPrompt(task, currentReport, round, effectiveContext)
-        : buildInvestigatorImprovementPrompt(
-            task,
-            currentReport,
-            round,
-            effectiveContext,
-          );
+  const persistMilestone = async (
+    status: BoostRunState["status"],
+    milestones: BoostRunState["milestones"],
+    wtDir?: string,
+  ): Promise<void> => {
+    if (!storage) return;
+    try {
+      await saveBoostState(storage, boostRunId, {
+        runId: boostRunId,
+        mode,
+        routing,
+        task,
+        status,
+        ...(wtDir ? { worktreeDirectory: wtDir } : {}),
+        milestones,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // Non-fatal storage persistence
+    }
+  };
 
-    const impResult = await runIsolatedWorker(
-      sessionClient,
-      sessionID,
-      `Boost ${labelPrefix} Improvement #${round}`,
-      impPrompt,
-      modelOverride,
-      signal,
-      undefined,
-      undefined,
-      { readOnly: isReadOnly, timeoutMs },
-    );
-    childSessionIDs.push(impResult.sessionID);
-    currentReport = impResult.text;
+  const milestones: BoostRunState["milestones"] = [
+    { name: "route", status: "done", summary: `mode=${mode}, routing=${routing}` },
+    { name: "layer0", status: "pending" },
+    ...(safeImprovementRounds > 0 ? [{ name: "improve", status: "pending" as const }] : []),
+    ...(!skipVerification ? [{ name: "verify", status: "pending" as const }] : []),
+  ];
+  await persistMilestone("running", milestones);
 
-    if (round < safeImprovementRounds && !hasReportUnresolvedGaps(currentReport)) {
-      await onProgress?.(
-        `Phase 2/3 (${labelPrefix}): Improvement #${round} report is clean — stopping improvement rounds early.`,
-      );
-      break;
+  // Optional worktree isolation for coder runs (investigate runs are already read-only).
+  let effectiveProjectID = explicitProjectID;
+  let createdWorktree: { directory: string } | undefined;
+  let worktreeFallback = false;
+  if (useWorktree && !isReadOnly && !continueSessionID) {
+    if (worktree && !effectiveProjectID && sessionClient.get) {
+      try {
+        const parent = await sessionClient.get({ sessionID });
+        effectiveProjectID = parent?.projectID;
+      } catch {
+        // Ignore if session.get fails
+      }
+    }
+    if (worktree && effectiveProjectID) {
+      throwIfAborted(signal, "Boost pipeline");
+      await onProgress?.("Phase 1b: Provisioning isolated git worktree...");
+      try {
+        const wt = await worktree.create({
+          projectID: effectiveProjectID,
+          name: boostRunId,
+        });
+        createdWorktree = { directory: wt.directory };
+      } catch {
+        createdWorktree = undefined;
+        worktreeFallback = true;
+      }
+    } else {
+      worktreeFallback = true;
     }
   }
 
-  // Phase 3: Independent Orchestrator Verification
-  let verificationVerdict: "PASS" | "FAIL" | "SKIPPED" = "SKIPPED";
-  let verificationNote = "";
+  let completedNormally = false;
+  try {
+    // Phase 2a: Layer 0 Worker
+    const l0Idx = milestones.findIndex((m) => m.name === "layer0");
+    if (l0Idx >= 0) milestones[l0Idx].status = "in_progress";
+    await persistMilestone("running", milestones, createdWorktree?.directory);
 
-  for (let attempt = 0; attempt <= safeMaxExtraRounds; attempt++) {
     await onProgress?.(
-      `Phase 3/3 (${labelPrefix}): Independent orchestrator spot-check...`,
+      `Phase 2/3 (${labelPrefix}, ${routing}): Running Layer 0 worker...`,
     );
+    const l0Prompt =
+      mode === "coder"
+        ? buildCoderWorkerL0Prompt(task, effectiveContext)
+        : buildInvestigatorWorkerL0Prompt(task, effectiveContext);
 
-    const verifyResult = await runIsolatedWorker(
+    const l0Result = await runIsolatedWorker(
       sessionClient,
       sessionID,
-      `Boost Orchestrator Verify #${attempt + 1}`,
-      buildOrchestratorVerifyPrompt(task, mode, currentReport, effectiveContext),
+      `Boost ${labelPrefix} L0`,
+      l0Prompt,
       modelOverride,
       signal,
-      undefined,
-      undefined,
-      { readOnly: mode !== "coder", timeoutMs },
+      createdWorktree,
+      continueSessionID,
+      {
+        readOnly: isReadOnly,
+        timeoutMs,
+        maxTurns: workerMaxTurns,
+        maxExplorationCalls: workerMaxExploration,
+      },
     );
-    childSessionIDs.push(verifyResult.sessionID);
-
-    const decision = parseVerificationDecision(verifyResult.text);
-    verificationNote = decision.reason;
-
-    const reportHasUnresolvedGaps = hasReportUnresolvedGaps(currentReport);
-    if (decision.passed && !reportHasUnresolvedGaps) {
-      verificationVerdict = "PASS";
-      break;
+    childSessionIDs.push(l0Result.sessionID);
+    if (l0Idx >= 0) {
+      milestones[l0Idx].status = "done";
+      milestones[l0Idx].summary = `session=${l0Result.sessionID}`;
     }
 
-    verificationVerdict = "FAIL";
-    if (attempt < safeMaxExtraRounds) {
+    let currentReport = l0Result.text;
+    let roundsExecuted = 0;
+
+    // Phase 2b: Iterative Adversarial Improvement Rounds
+    const impIdx = milestones.findIndex((m) => m.name === "improve");
+    if (impIdx >= 0) milestones[impIdx].status = "in_progress";
+    for (let round = 1; round <= safeImprovementRounds; round++) {
       roundsExecuted++;
-      const fixRound = roundsExecuted;
-      const feedbackReason = !decision.passed
-        ? decision.reason
-        : `${decision.reason}\n\nWorker report still contains unresolved gaps (e.g., Fatal/Critical/Blocking issues, Shallow Verification, Remaining Questions & Gaps, or a FAIL verdict).`;
       await onProgress?.(
-        `Phase 3/3 (${labelPrefix}): Spot-check found gaps; running targeted Improvement Worker #${fixRound}...`,
+        `Phase 2/3 (${labelPrefix}): Running Improvement Worker #${round}...`,
       );
+
       const impPrompt =
         mode === "coder"
-          ? buildCoderImprovementPrompt(
-              task,
-              currentReport,
-              fixRound,
-              effectiveContext,
-              feedbackReason,
-            )
+          ? buildCoderImprovementPrompt(task, currentReport, round, effectiveContext)
           : buildInvestigatorImprovementPrompt(
               task,
               currentReport,
-              fixRound,
+              round,
               effectiveContext,
-              feedbackReason,
             );
 
-      const fixResult = await runIsolatedWorker(
+      const impResult = await runIsolatedWorker(
         sessionClient,
         sessionID,
-        `Boost ${labelPrefix} Fix #${fixRound}`,
+        `Boost ${labelPrefix} Improvement #${round}`,
         impPrompt,
         modelOverride,
         signal,
+        createdWorktree,
         undefined,
-        undefined,
-        { readOnly: isReadOnly, timeoutMs },
+        {
+          readOnly: isReadOnly,
+          timeoutMs,
+          maxTurns: workerMaxTurns,
+          maxExplorationCalls: workerMaxExploration,
+        },
       );
-      childSessionIDs.push(fixResult.sessionID);
-      currentReport = fixResult.text;
+      childSessionIDs.push(impResult.sessionID);
+      currentReport = impResult.text;
+
+      if (round < safeImprovementRounds && !hasReportUnresolvedGaps(currentReport)) {
+        await onProgress?.(
+          `Phase 2/3 (${labelPrefix}): Improvement #${round} report is clean — stopping improvement rounds early.`,
+        );
+        break;
+      }
+    }
+    if (impIdx >= 0) {
+      milestones[impIdx].status = "done";
+      milestones[impIdx].summary = `rounds=${roundsExecuted}`;
+    }
+
+    // Phase 3: Independent Orchestrator Verification
+    let verificationVerdict: "PASS" | "FAIL" | "SKIPPED" = "SKIPPED";
+    let verificationNote = "";
+
+    const verifyIdx = milestones.findIndex((m) => m.name === "verify");
+    if (skipVerification) {
+      verificationVerdict = "SKIPPED";
+      verificationNote = "Verification skipped by caller.";
+    } else if (routing === "solo" && !hasReportUnresolvedGaps(currentReport)) {
+      verificationVerdict = "PASS";
+      verificationNote = "Solo fast-path: L0 report has no unresolved gaps.";
+      if (verifyIdx >= 0) {
+        milestones[verifyIdx].status = "done";
+        milestones[verifyIdx].summary = "solo-fast-path PASS";
+      }
+    } else {
+      if (verifyIdx >= 0) milestones[verifyIdx].status = "in_progress";
+      for (let attempt = 0; attempt <= safeMaxExtraRounds; attempt++) {
+        await onProgress?.(
+          `Phase 3/3 (${labelPrefix}): Independent orchestrator spot-check...`,
+        );
+
+        const verifyResult = await runIsolatedWorker(
+          sessionClient,
+          sessionID,
+          `Boost Orchestrator Verify #${attempt + 1}`,
+          buildOrchestratorVerifyPrompt(task, mode, currentReport, effectiveContext),
+          modelOverride,
+          signal,
+          createdWorktree,
+          undefined,
+          {
+            readOnly: mode !== "coder",
+            timeoutMs,
+            maxTurns: verifyMaxTurns,
+            maxExplorationCalls: workerMaxExploration,
+          },
+        );
+        childSessionIDs.push(verifyResult.sessionID);
+
+        const decision = parseVerificationDecision(verifyResult.text);
+        verificationNote = decision.reason;
+
+        const reportHasUnresolvedGaps = hasReportUnresolvedGaps(currentReport);
+        if (decision.passed && !reportHasUnresolvedGaps) {
+          verificationVerdict = "PASS";
+          break;
+        }
+
+        verificationVerdict = "FAIL";
+        if (attempt < safeMaxExtraRounds) {
+          roundsExecuted++;
+          const fixRound = roundsExecuted;
+          const feedbackReason = !decision.passed
+            ? decision.reason
+            : `${decision.reason}\n\nWorker report still contains unresolved gaps (e.g., Fatal/Critical/Blocking issues, Shallow Verification, Remaining Questions & Gaps, or a FAIL verdict).`;
+          await onProgress?.(
+            `Phase 3/3 (${labelPrefix}): Spot-check found gaps; running targeted Improvement Worker #${fixRound}...`,
+          );
+          const impPrompt =
+            mode === "coder"
+              ? buildCoderImprovementPrompt(
+                  task,
+                  currentReport,
+                  fixRound,
+                  effectiveContext,
+                  feedbackReason,
+                )
+              : buildInvestigatorImprovementPrompt(
+                  task,
+                  currentReport,
+                  fixRound,
+                  effectiveContext,
+                  feedbackReason,
+                );
+
+          const fixResult = await runIsolatedWorker(
+            sessionClient,
+            sessionID,
+            `Boost ${labelPrefix} Fix #${fixRound}`,
+            impPrompt,
+            modelOverride,
+            signal,
+            createdWorktree,
+            undefined,
+            {
+              readOnly: isReadOnly,
+              timeoutMs,
+              maxTurns: workerMaxTurns,
+              maxExplorationCalls: workerMaxExploration,
+            },
+          );
+          childSessionIDs.push(fixResult.sessionID);
+          currentReport = fixResult.text;
+        }
+      }
+      if (verifyIdx >= 0) {
+        milestones[verifyIdx].status = verificationVerdict === "FAIL" ? "failed" : "done";
+        milestones[verifyIdx].summary = verificationVerdict;
+      }
+    }
+
+    completedNormally = true;
+    await persistMilestone("completed", milestones, createdWorktree?.directory);
+
+    return {
+      mode,
+      routing,
+      roundsExecuted,
+      childSessionIDs,
+      report: currentReport,
+      verificationVerdict,
+      verificationNote,
+      ...(createdWorktree ? { worktreeDirectory: createdWorktree.directory } : {}),
+      ...(worktreeFallback ? { worktreeFallback: true } : {}),
+    };
+  } catch (err) {
+    await persistMilestone("failed", milestones, createdWorktree?.directory);
+    throw err;
+  } finally {
+    if (!completedNormally && createdWorktree && worktree && effectiveProjectID) {
+      await worktree
+        .remove({
+          projectID: effectiveProjectID,
+          directory: createdWorktree.directory,
+          force: true,
+        })
+        .catch(() => {});
     }
   }
-
-  return {
-    mode,
-    roundsExecuted,
-    childSessionIDs,
-    report: currentReport,
-    verificationVerdict,
-    verificationNote,
-  };
 }
