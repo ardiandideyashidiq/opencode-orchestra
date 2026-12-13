@@ -62,10 +62,12 @@ Tambahkan ke `opencode.jsonc` di root proyek atau konfigurasi global OpenCode:
 
 ### `/boost`
 ```text
-/boost [--coder | --investigate | --auto] [--rounds N] [--model provider/model] [--] <task>
+/boost [--coder | --investigate | --auto] [--solo | --delegate] [--rounds N] [--worktree] [--no-verify] [--model provider/model] [--] <task>
 ```
-- Gunakan `--coder` untuk perubahan kode & pengujian; `--investigate` untuk analisis/riset read-only.
-- Gunakan `--rounds N` untuk menambah jumlah putaran perbaikan (default `1`).
+- Gunakan `--coder` (`-c`) untuk perubahan kode & pengujian; `--investigate` (`-i`) untuk analisis/riset read-only.
+- Gunakan `--solo` (`--fast`) untuk mengeksekusi tugas sederhana secara langsung, atau `--delegate` (`--deep`) untuk memaksa *pipeline* penuh (default `auto`).
+- Gunakan `--rounds N` (`-r N`, `0..5`) untuk mengatur jumlah putaran perbaikan (default `1` pada `delegate`, `0` pada `solo`).
+- Gunakan `--worktree` (`-w`) untuk mengisolasi worker `coder` di git worktree terpisah dengan rollback otomatis saat gagal/abort, dan `--no-verify` (`--skip-verify`) untuk melewati verifikasi Phase 3.
 
 ### `/teamwork`
 ```text
@@ -79,8 +81,7 @@ Tambahkan ke `opencode.jsonc` di root proyek atau konfigurasi global OpenCode:
 /swarm [--fanout | --pipeline] [--workers N] [--worktree] [--model provider/model] [--] <task>
 ```
 - `--workers N`: dibatasi antara `2` sampai `6`.
-- `--worktree`: membuat git worktree per worker.
-  > **Peringatan V1:** Di implementasi V1 saat ini, blok `finally` di `src/swarm.ts` menghapus worktree dengan `force: true` sebelum return sehingga editan kode di `--worktree` ikut terhapus. Jangan gunakan `--worktree` untuk tugas penulisan kode sebelum perbaikan P0 di [Blueprint Redesign V2](v2-redesign.md) selesai.
+- `--worktree`: membuat git worktree per worker (perubahan dapat di-merge/reconcile oleh coordinator atau dibersihkan saat rollback/kill).
 
 ---
 
@@ -89,19 +90,17 @@ Tambahkan ke `opencode.jsonc` di root proyek atau konfigurasi global OpenCode:
 Semua tool berikut terdaftar di `src/index.ts` (dengan `additionalProperties: false`):
 
 ### Tool Orkestrasi Utama
-- **`boost`**: `{ task, mode?, rounds?, model?, additionalContext?, continueSessionID? }`
+- **`boost`**: `{ task, mode?, routing?, rounds?, useWorktree?, skipVerification?, model?, additionalContext?, continueSessionID? }`
 - **`teamwork`**: `{ task, mode?, maxQaRounds?, workers?, scopingContext?, model?, additionalContext? }`
 - **`swarm`**: `{ task, mode?, workers?, worktree?, model?, additionalContext? }`
 
-> **Catatan `additionalContext` (V1):** Jika diisi, pipeline V1 saat ini melewati `extractConversationContext()` dari parent session. Gunakan hanya jika kamu menyertakan konteks yang sudah lengkap, atau tunggu perbaikan penggabungan konteks di V2.
-
-### Tool Shared Board (Swarm)
-- **`swarm_board_post`**: `{ boardId, author, message, to?, tags? }`
-- **`swarm_board_read`**: `{ boardId, sinceSeq?, limit? }`
+### Tool Shared Board & Kontrol (Swarm)
+- **`swarm_board_post`**: `{ boardId, author?, message, channel?, to?, replyTo?, tags? }`
+- **`swarm_board_read`**: `{ boardId, channel?, sinceSeq?, limit? }`
 - **`swarm_board_head`**: `{ boardId }`
-- **`swarm_wait_check`**: `{ boardId, workerId, lastSeenSeq? }`
-
-> **Catatan Transparansi V1:** Meskipun `src/board.ts` sudah mendukung `channel`, skema tool `swarm_board_post` dan `swarm_board_read` di `src/index.ts` saat ini **belum** menyertakan `channel` maupun `workerId` (dengan `additionalProperties: false`). Sinkronisasi skema ini masuk prioritas P0 di [Blueprint Redesign V2](v2-redesign.md).
+- **`swarm_board_status`**: `{ boardId }` — mengembalikan status member, read cursor, latest post seq, channel, task, dan deteksi stall (`detectBoardStalls`).
+- **`swarm_wait_check`**: `{ boardId, workerId?, lastSeenSeq? }`
+- **`swarm_task`**: `{ boardId, op, id?, title?, assignee?, status?, summary? }` — membuat, memperbarui, atau melihat daftar task terstruktur di board.
 
 ## 4. Alur Dispatch dan Verifikasi
 

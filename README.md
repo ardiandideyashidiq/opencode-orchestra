@@ -6,7 +6,7 @@ Plugin OpenCode V2 (`@opencode/plugin`) yang menyediakan tiga *pipeline* orkestr
 
 | Perintah | Tool | Ringkasan Alur |
 | --- | --- | --- |
-| `/boost` | `boost` | `DeepCoder` / `DeepInvestigator` (Worker L0) → *Adversarial Improvement Worker* (*adaptive early-stop*) → *Orchestrator Spot-Check* (+ perbaikan jika gagal). |
+| `/boost` | `boost` | Routing adaptif `solo` vs `delegate` (`DeepCoder` / `DeepInvestigator` → *Improvement Worker* → *Orchestrator Spot-Check*) dengan isolasi `--worktree` opsional & persistensi state run. |
 | `/teamwork` | `teamwork` | Orkestrasi berbasis peran (`--swe`, `--review`, `--colosseum`, `--audit`, `--discover`) dengan *scoping interview* opsional (`--no-interview` / `[skip-interview]`), gerbang verifikasi paralel, dan persistensi milestone. |
 | `/swarm` | `swarm` | Eksekusi *worker* paralel (`--fanout` / `--pipeline`) dengan *shared message board* multi-channel (`@mention` & *idle park-guard*) dan isolasi *git worktree* opsional (`--worktree`). |
 

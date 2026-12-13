@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Boost Solo vs Delegation routing & worktree isolation**: added `--solo`/`--fast`, `--delegate`/`--deep`, `--worktree`, and `--no-verify` flags/schema options, `RunRegistry` `ctx.storage` snapshot persistence + locked `hydrate()`, and resilient markdown/JSON parsing for gap detection (`hasReportUnresolvedGaps`) and verification outputs.
+- **Swarm structured task board & stall detection**: added `swarm_task` (`create`/`update`/`list` with worker reassignment guards) and `swarm_board_status` (`detectBoardStalls`, including `@#channel` mentions), `replyTo` parent-author wakeup & peer-wait routing, `worktreeFallback` read-only enforcement in `swarm_spawn`, and `visibleWorkers` support for worktree sessions in `src/tui.ts`.
+
+### Fixed
+- **Teamwork parsing & interview/audit hardening**: preserved multi-line formatting and indentation when stripping `[skip-interview]` in `parseTeamworkArgs`, added an early empty-task guard in `runTeamworkPipeline`, aligned `dispatchDirective` to mention both `question` and `ask_question`, and hardened Victory Audit integration.
+
 ## [2.5.2] - 2026-12-11
 
 ### Fixed
