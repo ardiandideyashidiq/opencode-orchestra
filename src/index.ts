@@ -28,6 +28,7 @@ import {
   type BoostMode,
   type BoostRouting,
   type ModelRef,
+  type ResolvedTeamworkMode,
   type SwarmMode,
   type TeamworkMode,
 } from "./parser.js";
@@ -159,7 +160,8 @@ function readPluginConfig(options: Record<string, unknown> | undefined): {
 
 function verificationMode(requested: string): VerificationMode {
   if (requested === "swe" || requested === "swe_light") return "coder";
-  if (requested === "document_review") return "review";
+  if (requested === "document_review" || requested === "audit") return "review";
+  if (requested === "discover") return "investigate";
   return requested === "investigate" || requested === "review" || requested === "coder"
     ? requested
     : "generic";
@@ -238,7 +240,7 @@ function dispatchDirective(
   return [
     `[Orchestra ${role} command] The latest user message is the original request. Do not solve it inline and do not delegate it to a generic subagent.`,
     askFirst
-      ? `Use the \`question\` tool immediately with no preamble text to ask concise scoping questions first (do not ask in plain text when \`question\` is available), then call the \`${role}\` tool with the user's answers in \`scopingContext\`.`
+      ? `Use the \`question\` (or \`ask_question\`) tool immediately with no preamble text to ask concise scoping questions first (do not ask in plain text when a question tool is available), then call the \`${role}\` tool with the user's answers in \`scopingContext\`.`
       : `Call the \`${role}\` tool immediately with these arguments and zero preamble text to the user, keeping the task verbatim. Resolve ambiguity internally; do not ask routine questions.`,
     JSON.stringify(args),
     `The ${role} pipeline controls every worker and verifier. ${WAIT_FOR_ORCHESTRA}`,
@@ -250,7 +252,7 @@ const EMPTY_TASK_DIRECTIVE: Record<"boost" | "teamwork" | "swarm", string> = {
   boost:
     "The user invoked /boost without an inline task. If the conversation has a clear pending task, call boost immediately with no preamble text. Otherwise show /boost [--coder | --investigate] [--rounds=N] <task>. Do not invent a task.",
   teamwork:
-    "The user invoked /teamwork without an inline task. If a clear pending task exists, call teamwork immediately with no preamble text. Otherwise show /teamwork [--swe | --review | --audit | --discover | --colosseum] <task>. Do not invent a task.",
+    "The user invoked /teamwork without an inline task. If a clear pending task exists, call teamwork immediately with no preamble text. Otherwise show /teamwork [--swe | --swe-light | --review | --doc-review | --audit | --discover | --colosseum] [--no-interview] <task>. Do not invent a task.",
   swarm:
     "The user invoked /swarm without an inline task. If a clear pending task exists, call swarm immediately with no preamble text. Otherwise show /swarm [--fanout | --pipeline] <task>. Do not invent a task.",
 };
@@ -470,6 +472,7 @@ export default Plugin.define({
       additionalContext?: string;
     }): string => {
       let report = "";
+      let resolvedMode: ResolvedTeamworkMode = "swe";
       let gateVerdict: "PASS" | "FAIL" | "N/A" = "N/A";
       let gateSummary = "";
       return dispatchBackground({
@@ -488,25 +491,43 @@ export default Plugin.define({
             workers: params.workers ?? pluginCfg.teamworkWorkers,
             scopingContext: params.scopingContext,
             storage: ctx.storage,
+            maxWorkerTurns: pluginCfg.maxWorkerTurns,
+            maxExplorationCalls: pluginCfg.maxExplorationCalls,
             modelOverride: params.modelOverride,
             timeoutMs: pluginCfg.workerTimeoutMs,
             onProgress,
             signal,
           });
+          resolvedMode = result.mode;
           gateVerdict = result.gateVerdict;
           gateSummary = result.gateSummary;
           report = formatTeamworkOutput(result);
           return report;
         },
-        verify: async () =>
-          gateVerdict === "FAIL"
-            ? {
-                status: "blocked",
-                detail:
-                  gateSummary ||
-                  "Teamwork gate failed (FAIL); no verified answer. See the gate summary in the run report.",
-              }
-            : { status: "verified", answer: report },
+        verify: async (_report, signal) => {
+          if (gateVerdict === "FAIL") {
+            return {
+              status: "blocked",
+              detail:
+                gateSummary ||
+                "Teamwork gate failed (FAIL); no verified answer. See the gate summary in the run report.",
+            };
+          }
+          const outcome = await runVerifier(
+            params.sessionID,
+            params.task,
+            report,
+            verificationMode(resolvedMode),
+            params.modelOverride,
+            "Teamwork Victory Audit",
+            signal,
+          );
+          if (outcome.status !== "verified") return outcome;
+          return {
+            status: "verified",
+            answer: `${outcome.answer}\n\n---\n## Original Teamwork Report\n${report}`,
+          };
+        },
       });
     };
 
@@ -659,7 +680,7 @@ export default Plugin.define({
             directive: parsed.task
               ? dispatchDirective("teamwork", baseArgs, verificationMode(effectiveMode), true)
               : EMPTY_TASK_DIRECTIVE.teamwork,
-            ...(parsed.task ? { allowedTools: ["question"] } : {}),
+            ...(parsed.task ? { allowedTools: ["question", "ask_question"] } : {}),
           });
           await ctx.session.prompt({
             ...prompt,
@@ -820,7 +841,7 @@ export default Plugin.define({
               type: "string",
               enum: ["auto", "swe", "swe_light", "review", "document_review", "audit", "discover", "colosseum"],
               description:
-                "Teamwork track: auto (default), swe, review, audit, discover, or colosseum.",
+                "Teamwork track: auto (default), swe, swe_light, review, document_review, audit, discover, or colosseum.",
             },
             qaRounds: {
               type: "integer",
@@ -857,6 +878,9 @@ export default Plugin.define({
             scopingContext?: string;
             model?: string;
           };
+          if (!input.task || !input.task.trim()) {
+            return { content: "Blocked: teamwork requires a non-empty task description." };
+          }
 
           const modelOverride =
             parseModelRef(input.model) ?? pluginCfg.modelOverride;
@@ -1735,6 +1759,12 @@ export default Plugin.define({
         },
         execute: async (rawInput, context) => {
           const input = (rawInput ?? {}) as { runID?: string };
+          const formatLiveness = (r: { startedAt: number; updatedAt: number }) => {
+            const now = Date.now();
+            const elapsedSec = Math.max(0, Math.round((now - r.startedAt) / 1000));
+            const staleSec = Math.max(0, Math.round((now - r.updatedAt) / 1000));
+            return `elapsed=${elapsedSec}s lastUpdate=${staleSec}s ago`;
+          };
           if (input.runID) {
             const rec = runRegistry.get(input.runID);
             if (!rec) return { content: `Run not found: ${input.runID}` };
@@ -1744,7 +1774,7 @@ export default Plugin.define({
               };
             }
             return {
-              content: `${rec.runID} [${rec.role}] status=${rec.status} progress="${rec.progress}"`,
+              content: `${rec.runID} [${rec.role}] status=${rec.status} ${formatLiveness(rec)} progress="${rec.progress}"`,
             };
           }
           const list = runRegistry.list(context?.sessionID);
@@ -1755,7 +1785,7 @@ export default Plugin.define({
             content: list
               .map(
                 (r) =>
-                  `- ${r.runID} [${r.role}] status=${r.status} progress="${r.progress}"`,
+                  `- ${r.runID} [${r.role}] status=${r.status} ${formatLiveness(r)} progress="${r.progress}"`,
               )
               .join("\n"),
           };

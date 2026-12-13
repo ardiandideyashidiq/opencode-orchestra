@@ -28,6 +28,8 @@ export interface TeamworkPipelineOptions {
   workers?: number;
   scopingContext?: string;
   storage?: PluginStorage;
+  maxWorkerTurns?: number;
+  maxExplorationCalls?: number;
   modelOverride?: ModelRef;
   timeoutMs?: number;
   onProgress?: (status: string) => void | Promise<void>;
@@ -95,13 +97,18 @@ export function buildTeamworkReviewerPrompt(
   task: string,
   implementerReport: string,
   contextBlocks?: string,
+  openIssuesLedger?: readonly string[],
 ): string {
+  const ledgerBlock =
+    openIssuesLedger && openIssuesLedger.length > 0
+      ? `\n\n<cumulative_open_issues_ledger>\n${escapePromptTags(openIssuesLedger.join("\n"))}\n</cumulative_open_issues_ledger>`
+      : "";
   return `You are a Teamwork agent with role: **reviewer** (Gate Reviewer).
 - **reviewer**: Objective review — assess work quality, verify claims against the actual workspace, and issue a verdict.
 
 <original_task>
 ${escapePromptTags(task)}
-</original_task>${renderContextBlocks(contextBlocks)}
+</original_task>${renderContextBlocks(contextBlocks)}${ledgerBlock}
 
 <implementer_handoff>
 ${escapePromptTags(implementerReport)}
@@ -121,13 +128,18 @@ export function buildTeamworkCriticPrompt(
   task: string,
   subjectReport: string,
   contextBlocks?: string,
+  openIssuesLedger?: readonly string[],
 ): string {
+  const ledgerBlock =
+    openIssuesLedger && openIssuesLedger.length > 0
+      ? `\n\n<cumulative_open_issues_ledger>\n${escapePromptTags(openIssuesLedger.join("\n"))}\n</cumulative_open_issues_ledger>`
+      : "";
   return `You are a Teamwork agent with role: **critic**.
 - **critic**: Adversarial challenge — stress-test assumptions, find failure modes, edge cases, and propose counter-examples.
 
 <original_task>
 ${escapePromptTags(task)}
-</original_task>${renderContextBlocks(contextBlocks)}
+</original_task>${renderContextBlocks(contextBlocks)}${ledgerBlock}
 
 <subject_report>
 ${escapePromptTags(subjectReport)}
@@ -425,8 +437,10 @@ async function settleWorkerPair<T extends { sessionID: string; text: string }>(
   first: Promise<T>,
   second: Promise<T>,
   childSessionIDs: string[],
+  signal?: AbortSignal,
 ): Promise<[T, T]> {
   const [r1, r2] = await Promise.allSettled([first, second]);
+  throwIfAborted(signal, "Teamwork pipeline");
   if (r1.status === "fulfilled") childSessionIDs.push(r1.value.sessionID);
   if (r2.status === "fulfilled") childSessionIDs.push(r2.value.sessionID);
   if (r1.status === "rejected" && r2.status === "rejected") {
@@ -461,11 +475,30 @@ export async function runTeamworkPipeline(
     workers = 2,
     scopingContext,
     storage,
+    maxWorkerTurns,
+    maxExplorationCalls,
     modelOverride,
     timeoutMs,
     onProgress,
     signal,
   } = options;
+
+  const notifyProgress = async (status: string): Promise<void> => {
+    try {
+      await onProgress?.(status);
+    } catch {
+      // Non-fatal progress callback error
+    }
+  };
+
+  if (!rawTask.trim()) {
+    throw new Error("Teamwork pipeline requires a non-empty task description.");
+  }
+
+  const budgetMeta = {
+    ...(maxWorkerTurns !== undefined ? { maxTurns: maxWorkerTurns } : {}),
+    ...(maxExplorationCalls !== undefined ? { maxExplorationCalls } : {}),
+  };
 
   const parentContext = await extractConversationContext(
     sessionClient,
@@ -511,7 +544,7 @@ export async function runTeamworkPipeline(
   const childSessionIDs: string[] = [];
 
   throwIfAborted(signal, "Teamwork pipeline");
-  await onProgress?.("Teamwork Phase 1: Selecting workflow track...");
+  await notifyProgress("Teamwork Phase 1: Selecting workflow track...");
   const mode = await resolveTeamworkMode(
     sessionClient,
     sessionID,
@@ -525,7 +558,11 @@ export async function runTeamworkPipeline(
 
   try {
     if (mode === "swe_light") {
-      await onProgress?.("Teamwork SWE Light: Dispatching Implementer...");
+      await notifyProgress("Teamwork SWE Light: Dispatching Implementer...");
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "implement", status: "in_progress" },
+      ]);
       const implRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -535,10 +572,15 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { timeoutMs },
+        { timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(implRes.sessionID);
-      await onProgress?.("Teamwork SWE Light: Dispatching Gate Reviewer...");
+      await notifyProgress("Teamwork SWE Light: Dispatching Gate Reviewer...");
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "implement", status: "done" },
+        { name: "review_gate", status: "in_progress" },
+      ]);
       const revRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -548,7 +590,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(revRes.sessionID);
       const revDecision = parseVerificationDecision(revRes.text);
@@ -570,7 +612,11 @@ export async function runTeamworkPipeline(
     }
 
     if (mode === "document_review") {
-      await onProgress?.("Teamwork Document Review: Dispatching Spec/Document Reviewer...");
+      await notifyProgress("Teamwork Document Review: Dispatching Spec/Document Reviewer...");
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "document_review", status: "in_progress" },
+      ]);
       const docPrompt = [
         "You are a Teamwork agent with role: **document_reviewer** (Document & Spec Review Track).",
         "Do NOT modify repository files. Audit the target document/spec for:",
@@ -578,7 +624,7 @@ export async function runTeamworkPipeline(
         "2. Claims that contradict the actual codebase (verify cited paths/symbols).",
         "3. Actionable, prioritized recommendations (Critical / Major / Minor).",
         "",
-        `<original_task>\n${task}\n</original_task>`,
+        `<original_task>\n${escapePromptTags(task)}\n</original_task>`,
         ...(contextBlocks ? ["", contextBlocks] : []),
       ].join("\n");
       const docRes = await runIsolatedWorker(
@@ -590,7 +636,7 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(docRes.sessionID);
       await persist(mode, "completed", [
@@ -609,9 +655,13 @@ export async function runTeamworkPipeline(
     }
 
     if (mode === "discover") {
-      await onProgress?.(
+      await notifyProgress(
         "Teamwork Duo Discovery: Dispatching Explorer & Empirical Challenger in parallel...",
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "duo_discovery", status: "in_progress" },
+      ]);
       const [explorerRes, challengerRes] = await settleWorkerPair(
         runIsolatedWorker(
           sessionClient,
@@ -622,7 +672,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -633,14 +683,20 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         childSessionIDs,
+        signal,
       );
 
-      await onProgress?.(
+      await notifyProgress(
         "Teamwork Duo Discovery: Knowledge Curator synthesizing findings...",
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "duo_discovery", status: "done" },
+        { name: "knowledge_curation", status: "in_progress" },
+      ]);
       const curatorRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -655,11 +711,12 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(curatorRes.sessionID);
 
       await persist(mode, "completed", [
+        { name: "track_selected", status: "done" },
         { name: "duo_discovery", status: "done" },
         { name: "knowledge_curation", status: "done" },
       ]);
@@ -677,9 +734,13 @@ export async function runTeamworkPipeline(
     }
 
     if (mode === "audit") {
-      await onProgress?.(
+      await notifyProgress(
         "Teamwork Audit Track: Dispatching Forensic Auditor & Victory Auditor in parallel...",
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "forensic_and_victory_audit", status: "in_progress" },
+      ]);
       const [forensicRes, victoryRes] = await settleWorkerPair(
         runIsolatedWorker(
           sessionClient,
@@ -690,7 +751,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -701,9 +762,10 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         childSessionIDs,
+        signal,
       );
 
       const forensicDecision = parseVerificationDecision(forensicRes.text);
@@ -711,9 +773,14 @@ export async function runTeamworkPipeline(
       const auditVerdict: "PASS" | "FAIL" =
         forensicDecision.passed && victoryDecision.passed ? "PASS" : "FAIL";
 
-      await onProgress?.(
+      await notifyProgress(
         "Teamwork Audit Track: Synthesizing audit report...",
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "forensic_and_victory_audit", status: "done" },
+        { name: "synthesis", status: "in_progress" },
+      ]);
       const synthRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -728,11 +795,12 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(synthRes.sessionID);
 
       await persist(mode, auditVerdict === "PASS" ? "completed" : "failed", [
+        { name: "track_selected", status: "done" },
         { name: "forensic_and_victory_audit", status: "done" },
         { name: "synthesis", status: "done" },
       ]);
@@ -755,9 +823,13 @@ export async function runTeamworkPipeline(
     }
 
     if (mode === "review") {
-      await onProgress?.(
+      await notifyProgress(
         "Teamwork Review Track: Dispatching parallel Reviewer & Critic...",
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "parallel_review", status: "in_progress" },
+      ]);
       const [reviewerSettled, criticSettled] = await Promise.allSettled([
         runIsolatedWorker(
           sessionClient,
@@ -768,7 +840,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         runIsolatedWorker(
           sessionClient,
@@ -779,7 +851,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
       ]);
       throwIfAborted(signal, "Teamwork pipeline");
@@ -817,9 +889,14 @@ export async function runTeamworkPipeline(
           ? criticSettled.value.text
           : `[Critic failed: ${criticSettled.reason instanceof Error ? criticSettled.reason.message : String(criticSettled.reason)}]`;
 
-      await onProgress?.(
+      await notifyProgress(
         "Teamwork Review Track: Synthesizing executive summary...",
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "parallel_review", status: "done" },
+        { name: "synthesis", status: "in_progress" },
+      ]);
       const synthRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -829,11 +906,12 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(synthRes.sessionID);
 
       await persist(mode, "completed", [
+        { name: "track_selected", status: "done" },
         { name: "parallel_review", status: "done" },
         { name: "synthesis", status: "done" },
       ]);
@@ -858,9 +936,13 @@ export async function runTeamworkPipeline(
 
     if (mode === "colosseum") {
       const contenderCount = Number.isFinite(workers) ? Math.max(2, Math.min(5, Math.floor(workers))) : 2;
-      await onProgress?.(
+      await notifyProgress(
         `Teamwork Colosseum: Dispatching ${contenderCount} competing contenders in parallel...`,
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "contenders", status: "in_progress" },
+      ]);
 
       const contenderSettled = await Promise.allSettled(
         Array.from({ length: contenderCount }, (_, idx) =>
@@ -878,7 +960,7 @@ export async function runTeamworkPipeline(
             signal,
             undefined,
             undefined,
-            { readOnly: true, timeoutMs },
+            { readOnly: true, timeoutMs, ...budgetMeta },
           ),
         ),
       );
@@ -907,7 +989,12 @@ export async function runTeamworkPipeline(
         );
       }
 
-      await onProgress?.("Teamwork Colosseum: Independent Verifier checking contender claims...");
+      await notifyProgress("Teamwork Colosseum: Independent Verifier checking contender claims...");
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "contenders", status: "done" },
+        { name: "verifier", status: "in_progress" },
+      ]);
       const verifierRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -917,11 +1004,17 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(verifierRes.sessionID);
 
-      await onProgress?.("Teamwork Colosseum: Judge evaluating proposals...");
+      await notifyProgress("Teamwork Colosseum: Judge evaluating proposals...");
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "contenders", status: "done" },
+        { name: "verifier", status: "done" },
+        { name: "judge", status: "in_progress" },
+      ]);
       const judgeRes = await runIsolatedWorker(
         sessionClient,
         sessionID,
@@ -931,11 +1024,12 @@ export async function runTeamworkPipeline(
         signal,
         undefined,
         undefined,
-        { readOnly: true, timeoutMs },
+        { readOnly: true, timeoutMs, ...budgetMeta },
       );
       childSessionIDs.push(judgeRes.sessionID);
 
       await persist(mode, "completed", [
+        { name: "track_selected", status: "done" },
         { name: "contenders", status: "done" },
         { name: "verifier", status: "done" },
         { name: "judge", status: "done" },
@@ -952,8 +1046,12 @@ export async function runTeamworkPipeline(
       };
     }
 
-    // Default: SWE Light Track (Implementer -> Parallel Reviewer + Critic Gate -> QA Fix Loop)
-    await onProgress?.("Teamwork SWE: Dispatching Implementer...");
+    // Default: SWE Track (Implementer -> Parallel Reviewer + Critic Gate -> QA Fix Loop)
+    await notifyProgress("Teamwork SWE: Dispatching Implementer...");
+    await persist(mode, "running", [
+      { name: "track_selected", status: "done" },
+      { name: "implementer", status: "in_progress" },
+    ]);
     const implRes = await runIsolatedWorker(
       sessionClient,
       sessionID,
@@ -963,7 +1061,7 @@ export async function runTeamworkPipeline(
       signal,
       undefined,
       undefined,
-      { timeoutMs },
+      { timeoutMs, ...budgetMeta },
     );
     childSessionIDs.push(implRes.sessionID);
 
@@ -974,34 +1072,44 @@ export async function runTeamworkPipeline(
     const openIssuesLedger: string[] = [];
 
     for (let attempt = 0; attempt <= clampedMaxQaRounds; attempt++) {
-      await onProgress?.(
+      await notifyProgress(
         `Teamwork SWE: Running parallel Gate Reviewer & Critic (check #${attempt + 1})...`,
       );
+      await persist(mode, "running", [
+        { name: "track_selected", status: "done" },
+        { name: "implementer", status: "done" },
+        {
+          name: "qa_gate",
+          status: "in_progress",
+          summary: `Gate check #${attempt + 1}`,
+        },
+      ]);
 
       const [reviewerRes, criticRes] = await settleWorkerPair(
         runIsolatedWorker(
           sessionClient,
           sessionID,
           `Teamwork Gate Reviewer #${attempt + 1}`,
-          buildTeamworkReviewerPrompt(task, currentReport, contextBlocks),
+          buildTeamworkReviewerPrompt(task, currentReport, contextBlocks, openIssuesLedger),
           modelOverride,
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         runIsolatedWorker(
           sessionClient,
           sessionID,
           `Teamwork Critic #${attempt + 1}`,
-          buildTeamworkCriticPrompt(task, currentReport, contextBlocks),
+          buildTeamworkCriticPrompt(task, currentReport, contextBlocks, openIssuesLedger),
           modelOverride,
           signal,
           undefined,
           undefined,
-          { readOnly: true, timeoutMs },
+          { readOnly: true, timeoutMs, ...budgetMeta },
         ),
         childSessionIDs,
+        signal,
       );
 
       const revDecision = parseVerificationDecision(reviewerRes.text);
@@ -1026,9 +1134,18 @@ export async function runTeamworkPipeline(
       gateVerdict = "FAIL";
       if (attempt < clampedMaxQaRounds) {
         qaRoundsExecuted++;
-        await onProgress?.(
+        await notifyProgress(
           `Teamwork SWE: Gate found defects; running QA Fix Round #${qaRoundsExecuted}...`,
         );
+        await persist(mode, "running", [
+          { name: "track_selected", status: "done" },
+          { name: "implementer", status: "done" },
+          {
+            name: `qa_fix_${qaRoundsExecuted}`,
+            status: "in_progress",
+            summary: `QA Fix Round #${qaRoundsExecuted}`,
+          },
+        ]);
         const qaRes = await runIsolatedWorker(
           sessionClient,
           sessionID,
@@ -1046,7 +1163,7 @@ export async function runTeamworkPipeline(
           signal,
           undefined,
           undefined,
-          { timeoutMs },
+          { timeoutMs, ...budgetMeta },
         );
         childSessionIDs.push(qaRes.sessionID);
         currentReport = qaRes.text;
@@ -1054,6 +1171,7 @@ export async function runTeamworkPipeline(
     }
 
     await persist(mode, gateVerdict === "PASS" ? "completed" : "failed", [
+      { name: "track_selected", status: "done" },
       { name: "implementer", status: "done" },
       {
         name: "qa_gate",

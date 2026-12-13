@@ -496,10 +496,15 @@ export function parseTeamworkArgs(raw: string): ParsedTeamworkArgs {
   });
 
   let task = rawTask;
-  const skipPrefixMatch = task.match(/^\[skip-interview\]\s*/i);
-  if (skipPrefixMatch) {
+  if (/(?:^|\s)\[skip-interview\](?=\s|$)/i.test(task)) {
     skipInterview = true;
-    task = task.slice(skipPrefixMatch[0].length);
+    task = task
+      .replace(/^[ \t]*\[skip-interview\][ \t]*(?:\r?\n|$)/gim, "")
+      .replace(/([ \t]*)\[skip-interview\]([ \t]*)(?=\r?\n|$)/gi, "")
+      .replace(/(^|[ \t]+)\[skip-interview\][ \t]+/gi, (_m, lead: string) =>
+        lead ? " " : "",
+      )
+      .trim();
   }
 
   return {
@@ -519,7 +524,7 @@ const AUDIT_KEYWORDS =
   /\b(audit|forensic|compliance|security audit|vulnerability|hardening|post-?mortem|verify claims|deep audit)\b/i;
 
 const DISCOVER_KEYWORDS =
-  /\b(discover|explore|investigate|trace|understand|root cause|how does|map out|deep dive|research)\b/i;
+  /\b(discover|explore|investigate|trace|understand|root cause|how does|map out|deep dive|research|telusuri|jelaskan|analisis|cari tahu)\b/i;
 
 const REVIEW_KEYWORDS =
   /\b(review|critique|evaluate|assess|inspect|document review|pr review|code review|tinjau|evaluasi)\b/i;
